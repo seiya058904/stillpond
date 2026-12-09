@@ -9,9 +9,8 @@ import type { SurfaceWeather } from "./weather-pass";
 
 // All lengths are fractions of body length, measured back from the snout.
 const BODY_T = [0, 0.05, 0.12, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.92, 1] as const;
-const BODY_WIDTH = [0.03, 0.08, 0.122, 0.155, 0.162, 0.148, 0.12, 0.09, 0.062, 0.044, 0.032] as const;
+const BODY_WIDTH = [0.032, 0.082, 0.124, 0.156, 0.164, 0.15, 0.122, 0.092, 0.064, 0.046, 0.034] as const;
 const BAND = [-1, -0.66, -0.3, 0, 0.3, 0.66, 1] as const;
-const BAND_SHADE = [0.82, 0.94, 1.03, 1.03, 0.94, 0.82] as const;
 const SEGMENTS = BODY_T.length - 1, BANDS = BAND.length - 1;
 const TAIL_TRIANGLES = THREE.ShapeUtils.triangulateShape(SHUBUNKIN_TAIL.map(([x, y]) => new THREE.Vector2(x, y)), []);
 const PECTORAL_LENGTH = 0.27, PELVIC_LENGTH = 0.13;
@@ -20,38 +19,69 @@ const PELVIC: readonly (readonly [number, number])[] = [[0, 0], [0.7, 0.3], [1, 
 
 const Tone = { base: 0, deep: 1, sky: 2, red: 3, ink: 4, pearl: 5 } as const;
 // The pond composites vertex colors without re-encoding them, so these 0-255
-// values are the colors that appear on screen: a pearly slate calico that sits
-// with the koi's cream and red, rather than a saturated tropical blue.
+// values are the colors that appear on screen: a pearly nacreous slate-periwinkle
+// calico that harmonizes with the koi's ivory and vermilion.
 const onScreen = (r: number, g: number, b: number) => new THREE.Color().setRGB(r / 255, g / 255, b / 255);
-const TONES = [onScreen(104, 138, 168), onScreen(78, 110, 144), onScreen(164, 192, 208), onScreen(222, 92, 44), onScreen(36, 38, 46), onScreen(238, 232, 214)];
-const FIN_ROOT = onScreen(132, 168, 200), FIN_TIP = onScreen(206, 228, 236);
-const DORSAL = onScreen(64, 92, 124), EYE = onScreen(18, 20, 26), GLINT = onScreen(255, 255, 255);
+const TONES = [
+  onScreen(112, 148, 178),
+  onScreen(78, 112, 148),
+  onScreen(170, 198, 216),
+  onScreen(228, 90, 42),
+  onScreen(34, 38, 48),
+  onScreen(244, 238, 222),
+];
+const FIN_ROOT = onScreen(136, 174, 204), FIN_TIP = onScreen(218, 234, 240);
+const DORSAL = onScreen(74, 106, 140), EYE = onScreen(18, 20, 26), GLINT = onScreen(255, 255, 255);
 const MOUTH = onScreen(120, 60, 66), WATER_TINT = new THREE.Color(0x548775);
+
+interface CalicoPatch {
+  tone: number;
+  t: number;
+  across: number;
+  sides: number;
+  ringT: Float32Array;
+  ringU: Float32Array;
+}
+
+const PATCH_SIDES_TOTAL = 2 * 8 + 2 * 10 + 2 * 10 + 5 * 5; // 81 triangles = 243 vertices per fish
 
 // Budgets are vertices per fish; every frame writes exactly these amounts.
 const bodyVertices = SEGMENTS * BANDS * 6;
+const patchVertices = PATCH_SIDES_TOTAL * 3;
 const tailVertices = TAIL_TRIANGLES.length * 3 * 2;
 const pectoralVertices = (PECTORAL.length - 2) * 3 * 2, pelvicVertices = (PELVIC.length - 2) * 3 * 2;
 const detailVertices = 9 + 24 + 6 + 3; // dorsal, eyes, glints, mouth
 export const SHUBUNKIN_VERTEX_BUDGET = {
   membranes: tailVertices + pectoralVertices + pelvicVertices,
-  shapes: tailVertices + pectoralVertices + pelvicVertices + bodyVertices + detailVertices,
+  shapes: tailVertices + pectoralVertices + pelvicVertices + bodyVertices + patchVertices + detailVertices,
   shadows: SEGMENTS * 2 * 6 + tailVertices + pectoralVertices + pelvicVertices,
   lines: 3 * 2 * 2 + 2 * 2 * 2,
 } as const;
 
 interface Blob { tone: number; t: number; band: number; rt: number; rb: number }
 
-/** A fixed calico coat per fish slot: broad vermilion and pearl, then single-cell ink flecks. */
-export function shubunkinCoat(index: number): Uint8Array {
-  let state = (Math.imul(index + 1, 0x9e3779b1) ^ 0x5bd1e995) >>> 0;
+function bodyWidthAt(t: number): number {
+  if (t <= BODY_T[0]) return BODY_WIDTH[0];
+  for (let i = 1; i < BODY_T.length; i++) {
+    if (t <= BODY_T[i]) return BODY_WIDTH[i - 1] + (BODY_WIDTH[i] - BODY_WIDTH[i - 1]) * (t - BODY_T[i - 1]) / (BODY_T[i] - BODY_T[i - 1]);
+  }
+  return BODY_WIDTH[BODY_WIDTH.length - 1];
+}
+
+function makeRng(index: number, salt: number) {
+  let state = (Math.imul(index + 1, 0x9e3779b1) ^ salt) >>> 0 || 1;
   const unit = () => {
     state ^= state << 13; state >>>= 0;
     state ^= state >>> 17;
     state ^= state << 5; state >>>= 0;
     return state / 0x100000000;
   };
-  const range = (low: number, high: number) => low + (high - low) * unit();
+  return (low: number, high: number) => low + (high - low) * unit();
+}
+
+/** A fixed calico coat per fish slot: broad vermilion and pearl, then single-cell ink flecks. */
+export function shubunkinCoat(index: number): Uint8Array {
+  const range = makeRng(index, 0x5bd1e995);
   const blobs: Blob[] = [];
   const add = (tone: number, count: number, rt: readonly [number, number], rb: readonly [number, number]) => {
     for (let i = 0; i < count; i++) blobs.push({ tone, t: range(0.16, 0.94), band: range(-0.85, 0.85), rt: range(rt[0], rt[1]), rb: range(rb[0], rb[1]) });
@@ -66,7 +96,6 @@ export function shubunkinCoat(index: number): Uint8Array {
     for (let band = 0; band < BANDS; band++) {
       const across = (BAND[band] + BAND[band + 1]) * 0.5;
       let tone: number = Tone.base;
-      // The head stays clean so the eyes and gill line can be read.
       if (t < 0.12) tone = Tone.sky;
       else for (const blob of blobs) {
         const dt = (t - blob.t) / blob.rt, db = (across - blob.band) / blob.rb;
@@ -75,11 +104,31 @@ export function shubunkinCoat(index: number): Uint8Array {
       coat[segment * BANDS + band] = tone;
     }
   }
-  // Ink is painted per cell: a blob this small could fall between cell centers.
   for (let fleck = 0, count = 4 + index % 2; fleck < count; fleck++) {
     coat[Math.floor(range(2, SEGMENTS - 1)) * BANDS + Math.floor(range(0, BANDS))] = Tone.ink;
   }
   return coat;
+}
+
+/** Smooth organic calico blotches & crisp ink flecks layered over the nacreous blue base. */
+function shubunkinPatches(index: number): readonly CalicoPatch[] {
+  const range = makeRng(index, 0x5bd1e9a7);
+  const patches: CalicoPatch[] = [];
+  const push = (tone: number, t: number, across: number, rt: number, ra: number, sides: number, seed: number) => {
+    const ringT = new Float32Array(sides), ringU = new Float32Array(sides);
+    for (let i = 0; i < sides; i++) {
+      const a = i / sides * Math.PI * 2;
+      const wobble = 1 + Math.sin(a * 3 + seed) * 0.09 + Math.cos(a * 2 - seed * 0.7) * 0.05;
+      ringT[i] = clamp(t + Math.cos(a) * rt * wobble, 0.02, 0.98);
+      ringU[i] = clamp(across + Math.sin(a) * ra * wobble, -0.96, 0.96);
+    }
+    patches.push({ tone, t, across, sides, ringT, ringU });
+  };
+  for (let i = 0; i < 2; i++) push(Tone.deep, range(0.24, 0.84), range(-0.55, 0.55), range(0.11, 0.16), range(0.45, 0.68), 8, index * 4.1 + i * 1.9);
+  for (let i = 0; i < 2; i++) push(Tone.pearl, range(0.22, 0.86), range(-0.62, 0.62), range(0.08, 0.13), range(0.38, 0.6), 10, index * 3.7 + i * 2.3 + 5);
+  for (let i = 0; i < 2; i++) push(Tone.red, 0.24 + i * 0.34 + range(-0.07, 0.09), range(-0.52, 0.52), range(0.09, 0.14), range(0.44, 0.68), 10, index * 5.3 + i * 2.7 + 9);
+  for (let i = 0; i < 5; i++) push(Tone.ink, range(0.18, 0.88), range(-0.68, 0.68), range(0.02, 0.032), range(0.14, 0.24), 5, index * 6.1 + i * 1.7 + 14);
+  return patches;
 }
 
 export class ShubunkinRenderer {
@@ -91,17 +140,23 @@ export class ShubunkinRenderer {
   private readonly shapeBatch = new SurfaceGeometryBatch(this.shapes, SHUBUNKIN_VERTEX_BUDGET.shapes * MAX_SHUBUNKIN * 3, true);
   private readonly shadowBatch = new SurfaceGeometryBatch(this.shadows, SHUBUNKIN_VERTEX_BUDGET.shadows * MAX_SHUBUNKIN * 3, true);
   private readonly lineBatch = new SurfaceGeometryBatch(this.lines, SHUBUNKIN_VERTEX_BUDGET.lines * MAX_SHUBUNKIN * 3, true);
-  private readonly coats = Array.from({ length: MAX_SHUBUNKIN }, (_, index) => shubunkinCoat(index));
+  private readonly patches = Array.from({ length: MAX_SHUBUNKIN }, (_, index) => shubunkinPatches(index));
   // Visual follow-through only. It lives here so the shared simulation stays koi behavior;
   // a rebuilt renderer after GPU recovery simply starts relaxing from the current pose.
   private readonly finOpen = new Float32Array(MAX_SHUBUNKIN * 2).fill(0.3);
   private readonly order: number[] = [];
   private readonly sample = { x: 0, y: 0, forwardX: 1, forwardY: 0 };
+  private readonly sample2 = { x: 0, y: 0, forwardX: 1, forwardY: 0 };
   private readonly stationX = new Float32Array(BODY_T.length);
   private readonly stationY = new Float32Array(BODY_T.length);
   private readonly stationFX = new Float32Array(BODY_T.length);
   private readonly stationFY = new Float32Array(BODY_T.length);
+  private readonly stationFacing = new Float32Array(BODY_T.length);
   private readonly color = new THREE.Color();
+  private readonly colorB = new THREE.Color();
+  private readonly colorC = new THREE.Color();
+  private readonly colorD = new THREE.Color();
+  private readonly baseColor = new THREE.Color();
   private readonly finColor = new THREE.Color();
   private readonly shadowColor = new THREE.Color();
   private sunX = -0.58;
@@ -159,6 +214,7 @@ export class ShubunkinRenderer {
       sampleSwimSpine(fish, BODY_T[i], this.sample);
       this.stationX[i] = this.sample.x; this.stationY[i] = this.sample.y;
       this.stationFX[i] = this.sample.forwardX; this.stationFY[i] = this.sample.forwardY;
+      this.stationFacing[i] = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
     }
     this.shadowScale = 0.98 - fish.depth * 0.12;
     this.shadowX = -(weather?.lightDirection.x ?? -0.58) * (3 + fish.depth * 7) * (weather?.shadowScale ?? 1);
@@ -172,18 +228,17 @@ export class ShubunkinRenderer {
       : fish.state === SwimState.Burst ? 0 : fish.state === SwimState.Coast ? 0.36 : 0.22;
     for (let side = 0; side < 2; side++) {
       const sign = side === 0 ? -1 : 1;
-      // The fin on the inside of a turn opens like a brake.
       const target = clamp(rest + gulp * 0.45 + clamp(fish.angularVelocity * sign * 0.42, 0, 0.6), 0, 1);
       const slot = index * 2 + side;
       this.finOpen[slot] += (target - this.finOpen[slot]) * (1 - Math.exp(-7 * dt));
       const open = this.finOpen[slot];
-      // Pectorals scull alternately; a resting fish rows, a cruising one barely stirs.
       const scull = Math.sin(fish.finPhase + side * Math.PI) * (0.1 + open * 0.42);
       this.drawFin(fish, sign, 3, 0.85, PECTORAL, PECTORAL_LENGTH, 0.4 + open * 0.86 + scull, true);
       this.drawFin(fish, sign, 6, 0.8, PELVIC, PELVIC_LENGTH, 0.42 + open * 0.3 + scull * 0.3, false);
     }
 
-    this.drawBody(fish, index, gulp);
+    this.drawBody(fish, gulp);
+    this.drawPatches(fish, index);
     this.drawHead(fish, gulp);
   }
 
@@ -193,28 +248,30 @@ export class ShubunkinRenderer {
     for (let side = 0; side < 2; side++) {
       const sign = side === 0 ? -1 : 1;
       const streak = (index + side) % 2 === 0;
+      const inkAccent = (index + side) % 3 === 1;
       for (const triangle of TAIL_TRIANGLES) {
         for (const vertex of triangle) {
           const [t, width] = SHUBUNKIN_TAIL[vertex];
-          this.tailPoint(this.shapeBatch, fish, t, width * sign * opening, flex, this.tailColor(fish, t, streak), false);
+          this.tailPoint(this.shapeBatch, fish, t, width * sign * opening, flex, this.tailColor(fish, t, streak, inkAccent), false);
           this.tailPoint(this.shadowBatch, fish, t, width * sign * opening, flex, this.shadowColor, true);
         }
       }
       for (let ray = 0; ray < 3; ray++) {
-        const color = this.tailColor(fish, 1.3, false).multiplyScalar(0.93);
+        const color = this.tailColor(fish, 1.32, false, false).multiplyScalar(0.92);
         this.tailPoint(this.lineBatch, fish, 1.01, sign * 0.022 * opening, flex, color, false);
         this.tailPoint(this.lineBatch, fish, 1.34 + ray * 0.06, sign * (0.075 + ray * 0.06) * opening, flex, color, false);
       }
     }
   }
 
-  // Translucent toward the tip, with an occasional calico streak near the root.
-  private tailColor(fish: ShubunkinAgent, t: number, streak: boolean): THREE.Color {
+  // Translucent heart-shaped Bristol tail with delicate calico warmth near the root.
+  private tailColor(fish: ShubunkinAgent, t: number, streak: boolean, inkAccent: boolean): THREE.Color {
     const s = clamp((t - 0.94) / 0.66, 0, 1);
     this.finColor.copy(FIN_ROOT).lerp(FIN_TIP, s);
-    if (streak && s < 0.3) this.finColor.lerp(TONES[Tone.red], (0.3 - s) * 2);
+    if (streak && s < 0.34) this.finColor.lerp(TONES[Tone.red], (0.34 - s) * 1.75);
+    else if (inkAccent && s > 0.25 && s < 0.55) this.finColor.lerp(TONES[Tone.deep], 0.22);
     this.tint(this.finColor, fish.depth);
-    return this.finColor.lerp(WATER_TINT, s * s * 0.2);
+    return this.finColor.lerp(WATER_TINT, s * s * 0.22);
   }
 
   private tailPoint(batch: SurfaceGeometryBatch, fish: ShubunkinAgent, t: number, width: number, flex: number, color: THREE.Color, shadow: boolean): void {
@@ -229,15 +286,15 @@ export class ShubunkinRenderer {
     const rootX = this.stationX[station] + nx * BODY_WIDTH[station] * fish.bodyLength * inset;
     const rootY = this.stationY[station] + ny * BODY_WIDTH[station] * fish.bodyLength * inset;
     const theta = clamp(angle, 0.2, 1.5), cosine = Math.cos(theta), sine = Math.sin(theta);
-    // A rigid sweep around the root, so a membrane can never turn inside out.
     const ux = -fx * cosine + nx * sine, uy = -fy * cosine + ny * sine;
     const vx = fx * sine + nx * cosine, vy = fy * sine + ny * cosine;
-    this.finColor.copy(FIN_ROOT).lerp(FIN_TIP, sharp ? 0.55 : 0.4);
-    this.tint(this.finColor, fish.depth);
-    this.finColor.lerp(WATER_TINT, 0.14);
     for (let i = 1; i < contour.length - 1; i++) {
       for (const vertex of [0, i, i + 1]) {
         const [u, v] = contour[vertex];
+        const along = clamp(u, 0, 1);
+        this.finColor.copy(FIN_ROOT).lerp(FIN_TIP, (sharp ? 0.3 : 0.2) + along * 0.7);
+        this.tint(this.finColor, fish.depth);
+        this.finColor.lerp(WATER_TINT, 0.08 + along * along * 0.18);
         const x = rootX + (ux * u + vx * v) * length, y = rootY + (uy * u + vy * v) * length;
         this.point(this.shapeBatch, fish, x, y, this.finColor, false);
         this.point(this.shadowBatch, fish, x, y, this.shadowColor, true);
@@ -245,28 +302,46 @@ export class ShubunkinRenderer {
     }
   }
 
-  private drawBody(fish: ShubunkinAgent, index: number, gulp: number): void {
-    const coat = this.coats[index], length = fish.bodyLength;
+  private shadeSurface(out: THREE.Color, source: THREE.Color, t: number, across: number, facing: number, fish: ShubunkinAgent): void {
+    const longShade = 0.96 + Math.sin(clamp(t, 0, 1) * Math.PI) * 0.08;
+    const radial = 1.07 - 0.3 * Math.pow(Math.abs(across), 1.45);
+    const lit = clamp(across * facing, -1, 1);
+    const shade = (radial + lit * 0.17) * longShade;
+    out.copy(source).multiplyScalar(shade);
+    const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55 + fish.phaseOffset);
+    if (wave > 0.72 && lit > 0) {
+      const glint = (wave - 0.72) / 0.28 * this.shimmer;
+      if (glint > 0) out.lerp(TONES[Tone.pearl], glint * 0.42);
+    }
+    this.tint(out, fish.depth);
+  }
+
+  private baseToneAt(out: THREE.Color, t: number, across: number): THREE.Color {
+    // Silky nacreous periwinkle-sky head blending smoothly into deep slate-blue back & silvery flanks.
+    const head = 1 - clamp(t / 0.22, 0, 1);
+    const flank = Math.pow(Math.abs(across), 1.2);
+    out.copy(TONES[Tone.base]).lerp(TONES[Tone.sky], clamp(head * 0.72 + flank * 0.42, 0, 1));
+    return out;
+  }
+
+  private drawBody(fish: ShubunkinAgent, gulp: number): void {
+    const length = fish.bodyLength;
     for (let segment = 0; segment < SEGMENTS; segment++) {
       const widthA = this.bodyHalfWidth(segment, length, gulp), widthB = this.bodyHalfWidth(segment + 1, length, gulp);
-      const t = (BODY_T[segment] + BODY_T[segment + 1]) * 0.5;
-      // A soft scale glint sliding down the flank with the swimming wave.
-      const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55 + fish.phaseOffset);
-      const glint = wave > 0.72 ? (wave - 0.72) / 0.28 * this.shimmer : 0;
-      const facing = -this.stationFY[segment] * this.sunX + this.stationFX[segment] * this.sunY;
+      const tA = BODY_T[segment], tB = BODY_T[segment + 1];
+      const fA = this.stationFacing[segment], fB = this.stationFacing[segment + 1];
       for (let band = 0; band < BANDS; band++) {
-        const across = (BAND[band] + BAND[band + 1]) * 0.5;
-        const lit = clamp(across * facing, -1, 1);
-        this.color.copy(TONES[coat[segment * BANDS + band]]).multiplyScalar(BAND_SHADE[band] + lit * 0.16);
-        if (glint > 0 && lit > 0) this.color.lerp(TONES[Tone.pearl], glint * 0.42);
-        this.tint(this.color, fish.depth);
-        const a = BAND[band], b = BAND[band + 1];
-        this.bodyPoint(this.shapeBatch, fish, segment, a * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment, b * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, b * widthB, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment, a * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, b * widthB, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, a * widthB, this.color, false);
+        const u0 = BAND[band], u1 = BAND[band + 1];
+        this.shadeSurface(this.color, this.baseToneAt(this.baseColor, tA, u0), tA, u0, fA, fish);
+        this.shadeSurface(this.colorB, this.baseToneAt(this.baseColor, tA, u1), tA, u1, fA, fish);
+        this.shadeSurface(this.colorC, this.baseToneAt(this.baseColor, tB, u1), tB, u1, fB, fish);
+        this.shadeSurface(this.colorD, this.baseToneAt(this.baseColor, tB, u0), tB, u0, fB, fish);
+        this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
+        this.bodyPoint(this.shapeBatch, fish, segment, u1 * widthA, this.colorB, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
+        this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u0 * widthB, this.colorD, false);
       }
       for (let side = 0; side < 2; side++) {
         const sign = side === 0 ? -1 : 1;
@@ -276,6 +351,37 @@ export class ShubunkinRenderer {
         this.bodyPoint(this.shadowBatch, fish, segment, 0, this.shadowColor, true);
         this.bodyPoint(this.shadowBatch, fish, segment + 1, sign * widthB, this.shadowColor, true);
         this.bodyPoint(this.shadowBatch, fish, segment + 1, 0, this.shadowColor, true);
+      }
+    }
+  }
+
+  private drawPatches(fish: ShubunkinAgent, index: number): void {
+    const length = fish.bodyLength;
+    for (const patch of this.patches[index]) {
+      const tone = TONES[patch.tone];
+      sampleSwimSpine(fish, patch.t, this.sample);
+      const wC = bodyWidthAt(patch.t) * length;
+      const cx = this.sample.x - this.sample.forwardY * patch.across * wC;
+      const cy = this.sample.y + this.sample.forwardX * patch.across * wC;
+      const cFacing = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
+      this.shadeSurface(this.color, tone, patch.t, patch.across, cFacing, fish);
+      for (let i = 0; i < patch.sides; i++) {
+        const j = (i + 1) % patch.sides;
+        const tA = patch.ringT[i], uA = patch.ringU[i];
+        const tB = patch.ringT[j], uB = patch.ringU[j];
+        sampleSwimSpine(fish, tA, this.sample);
+        const wA = bodyWidthAt(tA) * length;
+        const ax = this.sample.x - this.sample.forwardY * uA * wA;
+        const ay = this.sample.y + this.sample.forwardX * uA * wA;
+        this.shadeSurface(this.colorB, tone, tA, uA, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish);
+        sampleSwimSpine(fish, tB, this.sample2);
+        const wB = bodyWidthAt(tB) * length;
+        const bx = this.sample2.x - this.sample2.forwardY * uB * wB;
+        const by = this.sample2.y + this.sample2.forwardX * uB * wB;
+        this.shadeSurface(this.colorC, tone, tB, uB, -this.sample2.forwardY * this.sunX + this.sample2.forwardX * this.sunY, fish);
+        this.point(this.shapeBatch, fish, cx, cy, this.color, false);
+        this.point(this.shapeBatch, fish, ax, ay, this.colorB, false);
+        this.point(this.shapeBatch, fish, bx, by, this.colorC, false);
       }
     }
   }
@@ -290,8 +396,7 @@ export class ShubunkinRenderer {
 
   private drawHead(fish: ShubunkinAgent, gulp: number): void {
     const length = fish.bodyLength;
-    // A dorsal fin that leans against the swimming wave, then eyes, gills and mouth.
-    this.color.copy(DORSAL); this.tint(this.color, fish.depth);
+    this.color.copy(DORSAL); this.tint(this.color, fish.depth); this.color.lerp(WATER_TINT, 0.14);
     const sway = Math.sin(fish.swimPhase - 2) * length * 0.022;
     this.localPoint(fish, 0.3, 0, this.color);
     this.localPoint(fish, 0.48, sway + length * 0.016, this.color);
@@ -305,7 +410,7 @@ export class ShubunkinRenderer {
 
     this.color.copy(EYE); this.tint(this.color, fish.depth * 0.6);
     const finColor = this.finColor.copy(GLINT); this.tint(finColor, fish.depth);
-    const eyeRadius = Math.max(0.85, length * 0.038), eyeAcross = length * 0.074;
+    const eyeRadius = Math.max(0.85, length * 0.036), eyeAcross = length * 0.074;
     sampleSwimSpine(fish, 0.085, this.sample);
     const eyeX = this.sample.x, eyeY = this.sample.y, fx = this.sample.forwardX, fy = this.sample.forwardY;
     for (let side = -1; side <= 1; side += 2) {

@@ -2,8 +2,9 @@
 // pond's artwork, so a row looks like the fish it adds. No raster assets.
 
 import { LONG_TAIL, SHUBUNKIN_TAIL } from "./fish-spine";
+import { clamp } from "./math";
 import type { SpeciesId } from "./settings/species";
-import { SMALL_SPECIES_PALETTES, SPECIES_ART, widthAt, type Rgb, type SmallSpeciesPalette, type SpeciesArt, type Vertex } from "./species-art";
+import { SMALL_SPECIES_PALETTES, SPECIES_ART, widthAt, type BodyPattern, type Rgb, type SmallSpeciesPalette, type SpeciesArt, type Vertex } from "./species-art";
 
 export type GlyphId = SpeciesId | "koi" | "wakin" | "butterfly-koi" | "shubunkin" | "medaka";
 export interface GlyphPath { d: string; fill: string }
@@ -20,9 +21,10 @@ const polygon = (points: readonly (readonly [number, number])[]): string =>
 const side = (contour: readonly Vertex[], sign: number) => contour.map(([t, across]) => [px(t), py(across * sign)] as const);
 
 interface PortraitInput extends Pick<SpeciesArt, "stations" | "widths" | "bands" | "palette" | "coat"> {
+  patterns?: readonly BodyPattern[];
   tail: readonly {left: readonly Vertex[]; right?: readonly Vertex[]; tone: Rgb; rightTone?: Rgb}[];
   fins?: readonly {contour: readonly Vertex[]; tone: Rgb}[];
-  marks?: readonly {t: number; across: number; length: number; width: number; tone: Rgb; mirror?: boolean; under?: boolean}[];
+  marks?: readonly {t: number; across: number; length: number; width: number; tone: Rgb; glint?: Rgb; mirror?: boolean; under?: boolean}[];
   ridges?: readonly {contour: readonly Vertex[]; tone: Rgb; mirror?: boolean}[];
   eye: {t: number; across: number; radius: number; tone: Rgb};
 }
@@ -57,6 +59,9 @@ function portrait(input: PortraitInput): Glyph {
       const cx = px(mark.t), cy = py(mark.across * sign), rx = mark.length * UNIT, ry = mark.width * UNIT;
       note([[cx - rx, cy - ry], [cx + rx, cy + ry]]);
       paths.push({d: ellipse(cx, cy, rx, ry), fill: fill(mark.tone)});
+      if (mark.glint) {
+        paths.push({d: ellipse(cx + rx * 0.22, cy - ry * 0.24, Math.max(1.5, rx * 0.3), Math.max(1.5, ry * 0.3)), fill: fill(mark.glint)});
+      }
     }
   };
   for (const mark of input.marks ?? []) if (mark.under) addMark(mark);
@@ -75,6 +80,41 @@ function portrait(input: PortraitInput): Glyph {
   }
   note([[px(1), py(widths[widths.length - 1])], [px(1), py(-widths[widths.length - 1])]]);
   for (const [tone, d] of cells) paths.push({d, fill: fill(input.palette[tone])});
+
+  // Render smooth organic body patterns (saddles, chevron bands, scute diamonds) onto the portrait.
+  for (const pattern of input.patterns ?? []) {
+    if (pattern.kind === "patch") {
+      const sides = pattern.sides ?? 12;
+      const pts: [number, number][] = [];
+      for (let i = 0; i < sides; i++) {
+        const a = i / sides * Math.PI * 2;
+        const wobble = 1 + Math.sin(a * 3 + pattern.seed) * 0.085 + Math.cos(a * 2 - pattern.seed * 0.7) * 0.05;
+        const pt = clamp(pattern.t + Math.cos(a) * pattern.rt * wobble, 0.01, 0.99);
+        const pu = clamp(pattern.across + Math.sin(a) * pattern.ra * wobble, -0.96, 0.96);
+        pts.push([px(pt), py(pu * widthAt(input, pt))]);
+      }
+      paths.push({d: polygon(pts), fill: fill(pattern.tone)});
+    } else if (pattern.kind === "band") {
+      const us = [-1, -0.5, 0, 0.5, 1];
+      const lead = us.map(u => {
+        const t = clamp(pattern.tStart + Math.abs(u) * pattern.slant, 0.01, 0.99);
+        return [px(t), py(u * widthAt(input, t))] as const;
+      });
+      const trail = [...us].reverse().map(u => {
+        const t = clamp(pattern.tEnd + Math.abs(u) * pattern.slant, 0.01, 0.99);
+        return [px(t), py(u * widthAt(input, t))] as const;
+      });
+      paths.push({d: polygon([...lead, ...trail]), fill: fill(pattern.tone)});
+    } else {
+      const w = widthAt(input, pattern.t);
+      const rx = pattern.rt * UNIT, ry = Math.max(1.1, pattern.ra * w * UNIT);
+      for (const sign of pattern.mirror ? [-1, 1] : [1]) {
+        const cx = px(pattern.t), cy = py(pattern.across * sign * w);
+        paths.push({d: polygon([[cx + rx, cy], [cx, cy + ry], [cx - rx, cy], [cx, cy - ry]]), fill: fill(pattern.tone)});
+      }
+    }
+  }
+
   for (const ridge of input.ridges ?? []) for (const sign of ridge.mirror ? [-1, 1] : [1]) add(side(ridge.contour, sign), ridge.tone);
   for (const mark of input.marks ?? []) if (!mark.under) addMark(mark);
   const {eye} = input;
@@ -91,16 +131,17 @@ function portrait(input: PortraitInput): Glyph {
 function fromArt(art: SpeciesArt): Glyph {
   return portrait({
     ...art,
+    patterns: art.patterns?.(0),
     tail: art.tail.layers.map(layer => ({left: layer.left, right: layer.right, tone: layer.tip, rightTone: layer.rightTip ?? layer.tip})),
     fins: art.fins.map(fin => {
       // The same rigid sweep the pond uses, frozen at its resting angle.
       const angle = fin.rest + fin.spread * 0.22, cosine = Math.cos(angle), sine = Math.sin(angle);
       const root = fin.inset * widthAt(art, fin.t);
-      return {tone: fin.tone, contour: fin.contour.map(([u, v]): Vertex => [
+      return {tone: fin.leadingTone ?? fin.tipTone ?? fin.tone, contour: fin.contour.map(([u, v]): Vertex => [
         fin.t + (u * cosine - v * sine) * fin.reach, root + (u * sine + v * cosine) * fin.reach,
       ])};
     }),
-    ridges: art.ridges.map(ridge => ({contour: ridge.contour, tone: ridge.tone, mirror: ridge.mirror})),
+    ridges: art.ridges.map(ridge => ({contour: ridge.contour, tone: ridge.crestTone ?? ridge.tone, mirror: ridge.mirror})),
     marks: art.marks,
     eye: {t: art.eye.t, across: art.eye.across, radius: art.eye.radius, tone: art.eye.pupil},
   });
@@ -141,12 +182,17 @@ const LONGFIN: PortraitInput = {
 };
 const SHUBUNKIN: PortraitInput = {
   stations: [0, 0.05, 0.12, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.92, 1],
-  widths: [0.03, 0.08, 0.122, 0.155, 0.162, 0.148, 0.12, 0.09, 0.062, 0.044, 0.032],
+  widths: [0.032, 0.082, 0.124, 0.156, 0.164, 0.15, 0.122, 0.092, 0.064, 0.046, 0.034],
   bands: SIX,
-  palette: [[104, 138, 168], [222, 92, 44], [238, 232, 214], [36, 38, 46]],
-  coat: () => (t, across) => t > 0.24 && t < 0.4 && across > -0.3 ? 1 : t > 0.46 && t < 0.6 && across < 0.3 ? 2 : t > 0.68 && t < 0.78 && across > 0.2 ? 3 : 0,
-  tail: [{left: SHUBUNKIN_TAIL, tone: [168, 198, 216]}],
-  fins: [{contour: [[0.2, 0.1], [0.26, 0.24], [0.42, 0.28], [0.44, 0.14]], tone: [168, 198, 216]}],
+  palette: [[112, 148, 178], [170, 198, 216]],
+  coat: () => (t) => (t < 0.16 ? 1 : 0),
+  patterns: [
+    {kind: "patch", t: 0.32, across: 0.15, rt: 0.12, ra: 0.62, tone: [228, 90, 42], seed: 1.4},
+    {kind: "patch", t: 0.55, across: -0.22, rt: 0.11, ra: 0.54, tone: [244, 238, 222], seed: 2.8},
+    {kind: "patch", t: 0.73, across: 0.2, rt: 0.045, ra: 0.3, tone: [34, 38, 48], seed: 4.1, sides: 6},
+  ],
+  tail: [{left: SHUBUNKIN_TAIL, tone: [182, 210, 224]}],
+  fins: [{contour: [[0.2, 0.1], [0.26, 0.24], [0.42, 0.28], [0.44, 0.14]], tone: [176, 206, 220]}],
   eye: {t: 0.085, across: 0.074, radius: 0.03, tone: [18, 20, 26]},
 };
 const rgb = (hex: number): Rgb => [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255];

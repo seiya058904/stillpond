@@ -184,6 +184,53 @@ describe("each species looks like itself", () => {
       for (const path of glyph.paths) expect(path.d).not.toContain("NaN");
     }
   });
+
+  it("keeps fixed pattern vertex budgets across all fish slots for every species", () => {
+    const countPatternVertices = (patterns: ReturnType<NonNullable<(typeof SPECIES_ART)[(typeof SPINE_SPECIES)[number]]["patterns"]>>) =>
+      patterns.reduce((sum, p) => sum + (p.kind === "patch" ? (p.sides ?? 12) * 3 : p.kind === "band" ? 36 : p.mirror ? 12 : 6), 0);
+    for (const id of SPINE_SPECIES) {
+      const art = SPECIES_ART[id];
+      if (!art.patterns) continue;
+      const expected = countPatternVertices(art.patterns(0));
+      for (let slot = 1; slot < 6; slot++) {
+        expect(countPatternVertices(art.patterns(slot)), `${id} slot ${slot}`).toBe(expected);
+      }
+    }
+  });
+
+  it("keeps rigid cartilaginous rostrums straight during sharp turning", () => {
+    for (const id of ["paddlefish", "sterlet"] as const) {
+      settings.set([id, "count"], 1);
+      const school = new School(), flock = population(school, id), fish = flock.fish[0];
+      const renderer = new SpeciesRenderer(-0.5, -0.4, "rigid-test");
+      const {budget} = compiledSpecies(id);
+      for (let frame = 0; frame < 60; frame++) {
+        if (frame === 10) school.scatter();
+        school.update(1 / 60, frame / 60);
+      }
+      fish.turnBend = 1.0;
+      renderer.update([flock], undefined, 1);
+      const pos = (renderer.group.children[0] as THREE.Mesh).geometry.getAttribute("position");
+      // First body segment starts right after membranes + under marks; check snout centerline stations stay aligned.
+      const bodyStart = budget.membranes;
+      // Extract left/right outer vertices at station 0 (snout tip), station 1, station 2 (all inside rigidHead)
+      const bandCount = SPECIES_ART[id].bands.length - 1;
+      const segVerts = bandCount * 6;
+      const centerAt = (seg: number) => {
+        const leftIdx = bodyStart + seg * segVerts;
+        const rightIdx = bodyStart + seg * segVerts + (bandCount - 1) * 6 + 1;
+        return {
+          x: (pos.getX(leftIdx) + pos.getX(rightIdx)) * 0.5,
+          y: (pos.getY(leftIdx) + pos.getY(rightIdx)) * 0.5,
+        };
+      };
+      const p0 = centerAt(0), p1 = centerAt(1), p2 = centerAt(2);
+      const v1x = p1.x - p0.x, v1y = p1.y - p0.y, v2x = p2.x - p1.x, v2y = p2.y - p1.y;
+      const cosAngle = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y));
+      expect(cosAngle, `${id} rostrum straightness`).toBeGreaterThan(0.999);
+      disposeRenderer(renderer);
+    }
+  });
 });
 
 describe("large and medium species on the shared koi system", () => {

@@ -4,7 +4,7 @@ import { buildRenderSpine, LONG_TAIL_ANCHOR, longTailFlex, longTailOpening, memb
 import { SwimState, type Koi } from "./koi";
 import { clamp } from "./math";
 import type { SpineSpeciesId } from "./settings/species";
-import { SPECIES_ART, widthAt, type FinArt, type MarkArt, type MembraneArt, type RidgeArt, type Rgb, type SpeciesArt, type Vertex } from "./species-art";
+import { SPECIES_ART, widthAt, type BodyPattern, type FinArt, type MarkArt, type MembraneArt, type RidgeArt, type Rgb, type SpeciesArt, type Vertex } from "./species-art";
 import { SurfaceGeometryBatch } from "./surface-geometry";
 import type { SurfaceWeather } from "./weather-pass";
 
@@ -19,16 +19,26 @@ export interface SpeciesFlock {
 const onScreen = ([r, g, b]: Rgb): THREE.Color => new THREE.Color().setRGB(r / 255, g / 255, b / 255);
 const triangulate = (contour: readonly Vertex[]): readonly number[][] =>
   THREE.ShapeUtils.triangulateShape(contour.map(([x, y]) => new THREE.Vector2(x, y)), []);
+const smoothstep = (edge0: number, edge1: number, x: number): number => {
+  const t = clamp((x - edge0) / Math.max(edge1 - edge0, 1e-6), 0, 1);
+  return t * t * (3 - 2 * t);
+};
 const WATER_TINT = new THREE.Color(0x548775);
 const WHITE = new THREE.Color(1, 1, 1);
 const BOTH_SIDES = [-1, 1] as const, ONE_SIDE = [1] as const;
 const RAY_SIDES = {left: [-1], right: [1], both: BOTH_SIDES} as const;
+const BAND_U = [-1, -0.66, -0.33, 0, 0.33, 0.66, 1] as const;
 
 interface CompiledSide { contour: readonly Vertex[]; triangles: readonly number[][]; root: THREE.Color; tip: THREE.Color; from: number; to: number }
 interface CompiledMembrane { sides: readonly [CompiledSide, CompiledSide]; shadow: boolean }
-interface CompiledFin { art: FinArt; triangles: readonly number[][]; color: THREE.Color; edge?: THREE.Color; rootWidth: number }
-interface CompiledRidge { art: RidgeArt; triangles: readonly number[][]; color: THREE.Color; from: number; span: number }
-interface CompiledMark { art: MarkArt; color: THREE.Color }
+interface CompiledFin { art: FinArt; triangles: readonly number[][]; color: THREE.Color; tipColor?: THREE.Color; leadingColor?: THREE.Color; edge?: THREE.Color; rootWidth: number }
+interface CompiledRidge { art: RidgeArt; triangles: readonly number[][]; color: THREE.Color; crestColor?: THREE.Color; maxAcross: number; from: number; span: number }
+interface CompiledMark { art: MarkArt; color: THREE.Color; rimColor?: THREE.Color; glintColor?: THREE.Color }
+type CompiledPattern =
+  | { kind: "patch"; t: number; across: number; rt: number; ra: number; color: THREE.Color; sides: number; ringT: Float32Array; ringU: Float32Array }
+  | { kind: "band"; tStart: number; tEnd: number; slant: number; color: THREE.Color }
+  | { kind: "diamond"; t: number; across: number; rt: number; ra: number; color: THREE.Color; mirror: boolean };
+
 export interface VertexBudget { shapes: number; shadows: number; lines: number; membranes: number }
 export interface CompiledSpecies {
   art: SpeciesArt;
@@ -81,9 +91,38 @@ export function membraneStrips(contour: readonly Vertex[]): {points: readonly Ve
 
 function compileSide(contour: readonly Vertex[], root: Rgb, tip: Rgb, curves: boolean): CompiledSide {
   const stations = contour.map(([t]) => t);
-  // A fin too small to show the wave does not need its extra vertices.
   const strips = curves ? membraneStrips(contour) : {points: contour, triangles: triangulate(contour)};
   return {contour: strips.points, triangles: strips.triangles, root: onScreen(root), tip: onScreen(tip), from: Math.min(...stations), to: Math.max(...stations)};
+}
+
+function compilePattern(pattern: BodyPattern): CompiledPattern {
+  if (pattern.kind === "patch") {
+    const sides = pattern.sides ?? 12;
+    const ringT = new Float32Array(sides);
+    const ringU = new Float32Array(sides);
+    for (let i = 0; i < sides; i++) {
+      const a = i / sides * Math.PI * 2;
+      const wobble = 1 + Math.sin(a * 3 + pattern.seed) * 0.085 + Math.cos(a * 2 - pattern.seed * 0.7) * 0.05;
+      ringT[i] = clamp(pattern.t + Math.cos(a) * pattern.rt * wobble, 0.01, 0.99);
+      ringU[i] = clamp(pattern.across + Math.sin(a) * pattern.ra * wobble, -0.97, 0.97);
+    }
+    return {kind: "patch", t: pattern.t, across: pattern.across, rt: pattern.rt, ra: pattern.ra, color: onScreen(pattern.tone), sides, ringT, ringU};
+  }
+  if (pattern.kind === "band") {
+    return {kind: "band", tStart: pattern.tStart, tEnd: pattern.tEnd, slant: pattern.slant, color: onScreen(pattern.tone)};
+  }
+  return {kind: "diamond", t: pattern.t, across: pattern.across, rt: pattern.rt, ra: pattern.ra, color: onScreen(pattern.tone), mirror: pattern.mirror === true};
+}
+
+function patternVertices(patterns: readonly BodyPattern[] | undefined): number {
+  if (!patterns) return 0;
+  let total = 0;
+  for (const p of patterns) {
+    if (p.kind === "patch") total += (p.sides ?? 12) * 3;
+    else if (p.kind === "band") total += (BAND_U.length - 1) * 6;
+    else total += 6 * (p.mirror ? 2 : 1);
+  }
+  return total;
 }
 
 function compile(art: SpeciesArt): CompiledSpecies {
@@ -95,21 +134,37 @@ function compile(art: SpeciesArt): CompiledSpecies {
     ],
   }));
   const fins = art.fins.map((fin): CompiledFin => ({
-    art: fin, triangles: triangulate(fin.contour), color: onScreen(fin.tone), edge: fin.edge ? onScreen(fin.edge.tone) : undefined,
+    art: fin, triangles: triangulate(fin.contour), color: onScreen(fin.tone),
+    tipColor: fin.tipTone ? onScreen(fin.tipTone) : undefined,
+    leadingColor: fin.leadingTone ? onScreen(fin.leadingTone) : undefined,
+    edge: fin.edge ? onScreen(fin.edge.tone) : undefined,
     rootWidth: widthAt(art, fin.t) * fin.inset,
   }));
   const ridges = art.ridges.map((ridge): CompiledRidge => {
     const stations = ridge.contour.map(([t]) => t), from = Math.min(...stations);
-    return {art: ridge, triangles: triangulate(ridge.contour), color: onScreen(ridge.tone), from, span: Math.max(...stations) - from};
+    const maxAcross = Math.max(...ridge.contour.map(([, a]) => Math.abs(a)), 0.001);
+    return {
+      art: ridge, triangles: triangulate(ridge.contour), color: onScreen(ridge.tone),
+      crestColor: ridge.crestTone ? onScreen(ridge.crestTone) : undefined,
+      maxAcross, from, span: Math.max(...stations) - from,
+    };
   });
-  const marks = art.marks.map((mark): CompiledMark => ({art: mark, color: onScreen(mark.tone)}));
+  const marks = art.marks.map((mark): CompiledMark => ({
+    art: mark, color: onScreen(mark.tone),
+    rimColor: mark.rimTone ? onScreen(mark.rimTone) : undefined,
+    glintColor: mark.glint ? onScreen(mark.glint) : undefined,
+  }));
   const segments = art.stations.length - 1, bandCount = art.bands.length - 1;
   const sum = <T,>(items: readonly T[], count: (item: T) => number): number => items.reduce((total, item) => total + count(item), 0);
   const membraneVertices = sum(tail, layer => (layer.sides[0].triangles.length + layer.sides[1].triangles.length) * 3)
     + sum(fins, fin => fin.triangles.length * 6);
-  const markVertices = (items: readonly CompiledMark[]) => sum(items, ({art: mark}) => mark.sides * 3 * (mark.mirror ? 2 : 1));
+  const markShapeVertices = (items: readonly CompiledMark[]) => sum(items, ({art: mark}) =>
+    (mark.sides * 3 + (mark.glint ? 6 : 0)) * (mark.mirror ? 2 : 1));
+  const markShadowVertices = (items: readonly CompiledMark[]) => sum(items, ({art: mark}) =>
+    mark.sides * 3 * (mark.mirror ? 2 : 1));
   const ridgeVertices = (items: readonly CompiledRidge[]) => sum(items, ridge => ridge.triangles.length * 3 * (ridge.art.mirror ? 2 : 1));
   const eyeVertices = 2 * art.eye.sides * 3 + (art.eye.glint ? 6 : 0);
+  const patVertices = patternVertices(art.patterns?.(0));
   const shadowLayers = tail.filter(layer => layer.shadow);
   const tailSides = tail.flatMap(layer => layer.sides);
   const waveFrom = Math.min(...tailSides.map(side => side.from));
@@ -126,10 +181,10 @@ function compile(art: SpeciesArt): CompiledSpecies {
     mouth: art.mouth ? onScreen(art.mouth) : null,
     budget: {
       membranes: membraneVertices,
-      shapes: membraneVertices + segments * bandCount * 6 + ridgeVertices(ridges) + markVertices(marks) + eyeVertices + (art.mouth ? 3 : 0),
+      shapes: membraneVertices + segments * bandCount * 6 + patVertices + ridgeVertices(ridges) + markShapeVertices(marks) + eyeVertices + (art.mouth ? 3 : 0),
       shadows: sum(shadowLayers, layer => (layer.sides[0].triangles.length + layer.sides[1].triangles.length) * 3)
         + sum(fins, fin => fin.triangles.length * 6) + segments * 12
-        + ridgeVertices(ridges.filter(ridge => ridge.art.shadow)) + markVertices(marks.filter(({art: mark}) => mark.shadow)),
+        + ridgeVertices(ridges.filter(ridge => ridge.art.shadow)) + markShadowVertices(marks.filter(({art: mark}) => mark.shadow)),
       lines: sum(art.tail.rays, ray => ray.side ? 2 : 4) + sum(art.fins, fin => fin.edge ? 4 : 0) + sum(art.lines, line => line.mirror ? 4 : 2),
     },
   };
@@ -154,7 +209,36 @@ export function speciesCoat(art: SpeciesArt, slot: number): Uint8Array {
   return coat;
 }
 
-interface FlockState { species: CompiledSpecies; coats: Uint8Array[]; finOpen: Float32Array }
+/** Precomputes smooth per-vertex base RGB colors across stations and bands for one fish slot. */
+function buildSmoothVertexColors(species: CompiledSpecies, coat: Uint8Array): Float32Array {
+  const {art, palette, segments, bandCount} = species;
+  const stationCount = art.stations.length, bandVerts = art.bands.length;
+  const rgb = new Float32Array(stationCount * bandVerts * 3);
+  for (let s = 0; s < stationCount; s++) {
+    const s0 = Math.max(0, s - 1), s1 = Math.min(segments - 1, s);
+    for (let b = 0; b < bandVerts; b++) {
+      const b0 = Math.max(0, b - 1), b1 = Math.min(bandCount - 1, b);
+      let r = 0, g = 0, bl = 0, n = 0;
+      for (let seg = s0; seg <= s1; seg++) {
+        for (let band = b0; band <= b1; band++) {
+          const c = palette[coat[seg * bandCount + band]];
+          r += c.r; g += c.g; bl += c.b; n++;
+        }
+      }
+      const off = (s * bandVerts + b) * 3;
+      rgb[off] = r / n; rgb[off + 1] = g / n; rgb[off + 2] = bl / n;
+    }
+  }
+  return rgb;
+}
+
+interface FlockState {
+  species: CompiledSpecies;
+  coats: Uint8Array[];
+  vertexColors: Float32Array[];
+  patterns: (readonly CompiledPattern[])[];
+  finOpen: Float32Array;
+}
 
 export class SpeciesRenderer {
   public readonly group = new THREE.Group();
@@ -170,11 +254,18 @@ export class SpeciesRenderer {
   private readonly orderFlock: number[] = [];
   private readonly orderFish: number[] = [];
   private readonly sample = {x: 0, y: 0, forwardX: 1, forwardY: 0};
+  private readonly sample2 = {x: 0, y: 0, forwardX: 1, forwardY: 0};
+  private readonly visualSpine = Array.from({length: 14}, () => ({x: 0, y: 0}));
+  private readonly visualPose = {renderSpine: this.visualSpine, heading: 0, bodyLength: 24, turnBend: 0};
   private stationX = new Float32Array(16);
   private stationY = new Float32Array(16);
   private stationFX = new Float32Array(16);
   private stationFY = new Float32Array(16);
+  private stationFacing = new Float32Array(16);
   private readonly color = new THREE.Color();
+  private readonly colorB = new THREE.Color();
+  private readonly colorC = new THREE.Color();
+  private readonly colorD = new THREE.Color();
   private readonly lineColor = new THREE.Color();
   private readonly shadowColor = new THREE.Color();
   private sunX = -0.58;
@@ -215,10 +306,16 @@ export class SpeciesRenderer {
     let state = this.states.get(flock.id);
     if (!state) {
       const species = compiledSpecies(flock.id);
-      state = {species, coats: [], finOpen: new Float32Array(0)};
+      state = {species, coats: [], vertexColors: [], patterns: [], finOpen: new Float32Array(0)};
       this.states.set(flock.id, state);
     }
-    while (state.coats.length < flock.bodies.length) state.coats.push(speciesCoat(state.species.art, state.coats.length));
+    while (state.coats.length < flock.bodies.length) {
+      const slot = state.coats.length;
+      const coat = speciesCoat(state.species.art, slot);
+      state.coats.push(coat);
+      state.vertexColors.push(buildSmoothVertexColors(state.species, coat));
+      state.patterns.push((state.species.art.patterns?.(slot) ?? []).map(compilePattern));
+    }
     if (state.finOpen.length < flock.bodies.length * 2) state.finOpen = new Float32Array(flock.bodies.length * 2).fill(0.3);
     return state;
   }
@@ -260,18 +357,94 @@ export class SpeciesRenderer {
     this.shapeBatch.commit(); this.shadowBatch.commit(); this.lineBatch.commit();
   }
 
+  /**
+   * Builds a render-only spine pose without mutating the shared Koi simulation state.
+   * Keeps cartilaginous rostrums (paddlefish, sterlet) straight and plump goldfish
+   * torsos (ranchu, panda butterfly, bubble eye) rounded during tight turns.
+   */
+  private prepareVisualPose(fish: SpeciesBody, art: SpeciesArt): typeof this.visualPose | SpeciesBody {
+    const rigid = art.rigidHead ?? 0;
+    const stiff = art.torsoStiffness ?? 0;
+    if (rigid <= 0 && stiff <= 0) return fish;
+    const src = fish.renderSpine, nodes = src.length, last = nodes - 1;
+    while (this.visualSpine.length < nodes) this.visualSpine.push({x: 0, y: 0});
+    this.visualPose.heading = fish.heading;
+    this.visualPose.bodyLength = fish.bodyLength;
+    this.visualPose.turnBend = fish.turnBend;
+
+    if (rigid > 0) {
+      sampleSwimSpine(fish, rigid, this.sample);
+      sampleSwimSpine(fish, Math.min(0.95, rigid + 0.14), this.sample2);
+      let fx = this.sample.x - this.sample2.x, fy = this.sample.y - this.sample2.y;
+      const mag = Math.hypot(fx, fy);
+      if (mag > 0.0001) { fx /= mag; fy /= mag; }
+      else { fx = Math.cos(fish.heading); fy = Math.sin(fish.heading); }
+      const ax = this.sample.x, ay = this.sample.y, len = fish.bodyLength;
+      const blendEnd = Math.min(0.95, rigid + 0.24);
+      const rigidIdx = Math.ceil(rigid * last);
+      for (let i = 0; i < nodes; i++) {
+        const t = i / last, out = this.visualSpine[i];
+        const rx = ax + fx * (rigid - t) * len, ry = ay + fy * (rigid - t) * len;
+        if (t <= rigid) {
+          out.x = rx; out.y = ry;
+        } else if (t < blendEnd) {
+          const w = smoothstep(rigid, blendEnd, t);
+          out.x = rx + (src[i].x - rx) * w;
+          out.y = ry + (src[i].y - ry) * w;
+        } else {
+          out.x = src[i].x; out.y = src[i].y;
+        }
+      }
+      // Smooth interior trailing nodes so sharp scatters curve gracefully without waist kinks.
+      const spacing = len / last;
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = Math.max(2, rigidIdx + 1); i < last; i++) {
+          const prev = this.visualSpine[i - 1], cur = this.visualSpine[i], next = this.visualSpine[i + 1];
+          cur.x = cur.x * 0.56 + (prev.x + next.x) * 0.22;
+          cur.y = cur.y * 0.56 + (prev.y + next.y) * 0.22;
+        }
+        // Re-enforce uniform spacing behind the rigid collar so the body never shrinks.
+        for (let i = Math.max(1, rigidIdx + 1); i < nodes; i++) {
+          const prev = this.visualSpine[i - 1], cur = this.visualSpine[i];
+          const dx = cur.x - prev.x, dy = cur.y - prev.y, d = Math.hypot(dx, dy);
+          if (d > 0.0001) { cur.x = prev.x + dx / d * spacing; cur.y = prev.y + dy / d * spacing; }
+        }
+      }
+      return this.visualPose;
+    }
+
+    // Plump goldfish torso stiffness: keep front half rounded while rear peduncle wags freely.
+    const p0 = src[0], pRef = src[Math.min(last, 4)];
+    let fx = p0.x - pRef.x, fy = p0.y - pRef.y;
+    const mag = Math.hypot(fx, fy);
+    if (mag > 0.0001) { fx /= mag; fy /= mag; }
+    else { fx = Math.cos(fish.heading); fy = Math.sin(fish.heading); }
+    const len = fish.bodyLength;
+    for (let i = 0; i < nodes; i++) {
+      const t = i / last, out = this.visualSpine[i];
+      const w = stiff * (1 - smoothstep(0.16, 0.72, t));
+      const rx = p0.x - fx * t * len, ry = p0.y - fy * t * len;
+      out.x = src[i].x + (rx - src[i].x) * w;
+      out.y = src[i].y + (ry - src[i].y) * w;
+    }
+    return this.visualPose;
+  }
+
   private drawFish(fish: SpeciesBody, state: FlockState, slot: number, dt: number, weather?: Readonly<SurfaceWeather>): void {
     const {species} = state, {art} = species;
     buildRenderSpine(fish);
+    const pose = this.prepareVisualPose(fish, art);
     if (art.stations.length > this.stationX.length) {
       const size = art.stations.length;
       this.stationX = new Float32Array(size); this.stationY = new Float32Array(size);
       this.stationFX = new Float32Array(size); this.stationFY = new Float32Array(size);
+      this.stationFacing = new Float32Array(size);
     }
     for (let i = 0; i < art.stations.length; i++) {
-      sampleSwimSpine(fish, art.stations[i], this.sample);
+      sampleSwimSpine(pose, art.stations[i], this.sample);
       this.stationX[i] = this.sample.x; this.stationY[i] = this.sample.y;
       this.stationFX[i] = this.sample.forwardX; this.stationFY[i] = this.sample.forwardY;
+      this.stationFacing[i] = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
     }
     // The same light and shadow rules as the other medium fish.
     this.shadowScale = 0.98 - fish.depth * 0.12;
@@ -279,21 +452,22 @@ export class SpeciesRenderer {
     this.shadowY = (weather?.lightDirection.y ?? 0.82) * (3 + fish.depth * 7) * (weather?.shadowScale ?? 1);
     this.shadowColor.setRGB(0.85 - fish.depth * 0.65, 0, 0);
 
-    this.drawTail(fish, species);
+    this.drawTail(fish, pose, species);
     const gulp = Math.sin(Math.PI * clamp(fish.gulpAnimation / Math.max(FISH.feeding.animationDurationSeconds, 0.001), 0, 1));
-    this.drawFins(fish, species, state.finOpen, slot, gulp, dt);
-    this.drawMarks(fish, species.under, slot, gulp);
-    this.drawBody(fish, species, state.coats[slot], gulp);
-    this.drawRidges(fish, species, slot);
-    this.drawMarks(fish, species.over, slot, gulp);
-    this.drawLines(fish, species);
-    this.drawEyes(fish, species);
+    this.drawFins(fish, pose, species, state.finOpen, slot, gulp, dt);
+    this.drawMarks(fish, pose, species.under, slot, gulp);
+    this.drawBody(fish, species, state.vertexColors[slot], gulp);
+    this.drawPatterns(fish, pose, species, state.patterns[slot]);
+    this.drawRidges(fish, pose, species, slot);
+    this.drawMarks(fish, pose, species.over, slot, gulp);
+    this.drawLines(fish, pose, species);
+    this.drawEyes(fish, pose, species);
     if (species.mouth) this.drawMouth(fish, species.mouth, gulp);
   }
 
   // Every caudal fin runs on the same functions as the platinum longfin: one anchor
   // tangent, the shared opening and flex clocks. Only its outline and colors differ.
-  private drawTail(fish: SpeciesBody, species: CompiledSpecies): void {
+  private drawTail(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies): void {
     const {tail} = species.art;
     const opening = longTailOpening(fish), flex = longTailFlex(fish) * tail.flex;
     for (const layer of species.tail) {
@@ -306,8 +480,8 @@ export class SpeciesRenderer {
             const along = clamp((t - part.from) / span, 0, 1);
             this.color.copy(part.root).lerp(part.tip, along);
             this.tint(this.color, fish.depth);
-            this.color.lerp(WATER_TINT, along * along * 0.16);
-            membranePoint(fish, LONG_TAIL_ANCHOR, t, width * sign * opening, flex + this.tailWave(fish, species, t), this.sample);
+            this.color.lerp(WATER_TINT, along * along * 0.2);
+            membranePoint(pose, LONG_TAIL_ANCHOR, t, width * sign * opening, flex + this.tailWave(fish, species, t), this.sample);
             this.point(this.shapeBatch, fish, this.sample.x, this.sample.y, this.color, false);
             if (layer.shadow) this.point(this.shadowBatch, fish, this.sample.x, this.sample.y, this.shadowColor, true);
           }
@@ -317,14 +491,14 @@ export class SpeciesRenderer {
     this.lineColor.copy(species.rayColor); this.tint(this.lineColor, fish.depth);
     for (const ray of tail.rays) {
       for (const sign of RAY_SIDES[ray.side ?? "both"]) {
-        this.rayPoint(fish, species, ray.from, sign, opening, flex);
-        this.rayPoint(fish, species, ray.to, sign, opening, flex);
+        this.rayPoint(fish, pose, species, ray.from, sign, opening, flex);
+        this.rayPoint(fish, pose, species, ray.to, sign, opening, flex);
       }
     }
   }
 
-  private rayPoint(fish: SpeciesBody, species: CompiledSpecies, point: Vertex, sign: number, opening: number, flex: number): void {
-    membranePoint(fish, LONG_TAIL_ANCHOR, point[0], point[1] * sign * opening, flex + this.tailWave(fish, species, point[0]), this.sample);
+  private rayPoint(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies, point: Vertex, sign: number, opening: number, flex: number): void {
+    membranePoint(pose, LONG_TAIL_ANCHOR, point[0], point[1] * sign * opening, flex + this.tailWave(fish, species, point[0]), this.sample);
     this.point(this.lineBatch, fish, this.sample.x, this.sample.y, this.lineColor, false);
   }
 
@@ -340,7 +514,7 @@ export class SpeciesRenderer {
   // Pectorals scull alternately: tucked while cruising, rowing at rest, and the fin on
   // the inside of a turn opens as a brake. Each is a membrane on one tangent, so it
   // can never fold inside out however sharply the fish turns.
-  private drawFins(fish: SpeciesBody, species: CompiledSpecies, finOpen: Float32Array, slot: number, gulp: number, dt: number): void {
+  private drawFins(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies, finOpen: Float32Array, slot: number, gulp: number, dt: number): void {
     const rest = fish.state === SwimState.Hover ? 1 : fish.state === SwimState.Pivot ? 0.85
       : fish.state === SwimState.Burst ? 0 : fish.state === SwimState.Coast ? 0.36 : 0.22;
     for (let side = 0; side < 2; side++) {
@@ -355,19 +529,26 @@ export class SpeciesRenderer {
         const {art} = fin;
         const angle = clamp(art.rest + open * art.spread + scull * art.scull, 0.2, 1.5);
         const cosine = Math.cos(angle), sine = Math.sin(angle);
-        this.color.copy(fin.color); this.tint(this.color, fish.depth); this.color.lerp(WATER_TINT, 0.1);
         for (const triangle of fin.triangles) {
           for (const vertex of triangle) {
-            this.finPoint(fish, fin, vertex, cosine, sine, sign, flex);
+            const pt = art.contour[vertex], along = clamp(pt[0], 0, 1);
+            this.color.copy(fin.color);
+            if (fin.tipColor) this.color.lerp(fin.tipColor, along);
+            if (fin.leadingColor && pt[1] > 0.22 && pt[0] > 0.25) {
+              this.color.lerp(fin.leadingColor, clamp((pt[1] - 0.2) * 3.5, 0, 0.85));
+            }
+            this.tint(this.color, fish.depth);
+            this.color.lerp(WATER_TINT, 0.08 + along * along * 0.16);
+            this.finPoint(pose, fin, vertex, cosine, sine, sign, flex);
             this.point(this.shapeBatch, fish, this.sample.x, this.sample.y, this.color, false);
             this.point(this.shadowBatch, fish, this.sample.x, this.sample.y, this.shadowColor, true);
           }
         }
         if (art.edge && fin.edge) {
           this.lineColor.copy(fin.edge); this.tint(this.lineColor, fish.depth);
-          this.finPoint(fish, fin, art.edge.from, cosine, sine, sign, flex);
+          this.finPoint(pose, fin, art.edge.from, cosine, sine, sign, flex);
           this.point(this.lineBatch, fish, this.sample.x, this.sample.y, this.lineColor, false);
-          this.finPoint(fish, fin, art.edge.to, cosine, sine, sign, flex);
+          this.finPoint(pose, fin, art.edge.to, cosine, sine, sign, flex);
           this.point(this.lineBatch, fish, this.sample.x, this.sample.y, this.lineColor, false);
         }
       }
@@ -375,38 +556,53 @@ export class SpeciesRenderer {
   }
 
   /** A rigid sweep around the fin's root, in its own coordinates, on one tangent. */
-  private finPoint(fish: SpeciesBody, fin: CompiledFin, vertex: number, cosine: number, sine: number, sign: number, flex: number): void {
+  private finPoint(pose: typeof this.visualPose | SpeciesBody, fin: CompiledFin, vertex: number, cosine: number, sine: number, sign: number, flex: number): void {
     const {art} = fin, point = art.contour[vertex], u = point[0], v = point[1];
     const t = art.t + (u * cosine - v * sine) * art.reach;
     const width = fin.rootWidth + (u * sine + v * cosine) * art.reach;
-    membranePoint(fish, art.t, t, width * sign, flex, this.sample);
+    membranePoint(pose, art.t, t, width * sign, flex, this.sample);
   }
 
-  private drawBody(fish: SpeciesBody, species: CompiledSpecies, coat: Uint8Array, gulp: number): void {
+  /** Smooth volumetric shading shared across body vertices and smooth pattern overlays. */
+  private shadeSurface(out: THREE.Color, r: number, g: number, b: number, t: number, across: number, facing: number, fish: SpeciesBody, species: CompiledSpecies): void {
+    const longShade = 0.96 + Math.sin(clamp(t, 0, 1) * Math.PI) * 0.08;
+    const radial = 1.07 - 0.3 * Math.pow(Math.abs(across), 1.45);
+    const lit = clamp(across * facing, -1, 1);
+    const shade = (radial + lit * 0.17) * longShade;
+    out.setRGB(r * shade, g * shade, b * shade);
+    const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55);
+    if (wave > 0.72 && lit > 0) {
+      const glint = (wave - 0.72) / 0.28 * this.shimmer * species.art.shimmer;
+      if (glint > 0) out.lerp(species.glint, glint * 0.42);
+    }
+    this.tint(out, fish.depth);
+  }
+
+  private drawBody(fish: SpeciesBody, species: CompiledSpecies, vertexRGB: Float32Array, gulp: number): void {
     const {art, segments, bandCount} = species, {bands, stations, widths} = art, length = fish.bodyLength;
+    const bandVerts = bands.length;
     const swell = species.mouth ? gulp * 0.3 : 0;
     for (let segment = 0; segment < segments; segment++) {
       const widthA = widths[segment] * length * (segment < 2 ? 1 + swell : 1);
       const widthB = widths[segment + 1] * length * (segment + 1 < 2 ? 1 + swell : 1);
-      const t = (stations[segment] + stations[segment + 1]) * 0.5;
-      // A soft scale glint sliding down the flank with the swimming wave.
-      const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55);
-      const glint = wave > 0.72 ? (wave - 0.72) / 0.28 * this.shimmer * art.shimmer : 0;
-      const facing = -this.stationFY[segment] * this.sunX + this.stationFX[segment] * this.sunY;
+      const tA = stations[segment], tB = stations[segment + 1];
+      const fA = this.stationFacing[segment], fB = this.stationFacing[segment + 1];
       for (let band = 0; band < bandCount; band++) {
-        const across = (bands[band] + bands[band + 1]) * 0.5;
-        const lit = clamp(across * facing, -1, 1);
-        const shade = 1.05 - 0.27 * Math.pow(Math.abs(across), 1.3) + lit * 0.16;
-        this.color.copy(species.palette[coat[segment * bandCount + band]]).multiplyScalar(shade);
-        if (glint > 0 && lit > 0) this.color.lerp(species.glint, glint * 0.42);
-        this.tint(this.color, fish.depth);
-        const a = bands[band], b = bands[band + 1];
-        this.bodyPoint(this.shapeBatch, fish, segment, a * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment, b * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, b * widthB, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment, a * widthA, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, b * widthB, this.color, false);
-        this.bodyPoint(this.shapeBatch, fish, segment + 1, a * widthB, this.color, false);
+        const u0 = bands[band], u1 = bands[band + 1];
+        const oA0 = (segment * bandVerts + band) * 3;
+        const oA1 = oA0 + 3;
+        const oB0 = ((segment + 1) * bandVerts + band) * 3;
+        const oB1 = oB0 + 3;
+        this.shadeSurface(this.color, vertexRGB[oA0], vertexRGB[oA0 + 1], vertexRGB[oA0 + 2], tA, u0, fA, fish, species);
+        this.shadeSurface(this.colorB, vertexRGB[oA1], vertexRGB[oA1 + 1], vertexRGB[oA1 + 2], tA, u1, fA, fish, species);
+        this.shadeSurface(this.colorC, vertexRGB[oB1], vertexRGB[oB1 + 1], vertexRGB[oB1 + 2], tB, u1, fB, fish, species);
+        this.shadeSurface(this.colorD, vertexRGB[oB0], vertexRGB[oB0 + 1], vertexRGB[oB0 + 2], tB, u0, fB, fish, species);
+        this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
+        this.bodyPoint(this.shapeBatch, fish, segment, u1 * widthA, this.colorB, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
+        this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
+        this.bodyPoint(this.shapeBatch, fish, segment + 1, u0 * widthB, this.colorD, false);
       }
       for (let side = 0; side < 2; side++) {
         const sign = side === 0 ? -1 : 1;
@@ -420,14 +616,102 @@ export class SpeciesRenderer {
     }
   }
 
-  private drawRidges(fish: SpeciesBody, species: CompiledSpecies, slot: number): void {
+  private drawPatterns(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies, patterns: readonly CompiledPattern[]): void {
+    if (patterns.length === 0) return;
+    const {art} = species, length = fish.bodyLength;
+    for (const pattern of patterns) {
+      const {r, g, b} = pattern.color;
+      if (pattern.kind === "patch") {
+        sampleSwimSpine(pose, pattern.t, this.sample);
+        const wCenter = widthAt(art, pattern.t) * length;
+        const cx = this.sample.x - this.sample.forwardY * pattern.across * wCenter;
+        const cy = this.sample.y + this.sample.forwardX * pattern.across * wCenter;
+        const cFacing = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
+        this.shadeSurface(this.color, r, g, b, pattern.t, pattern.across, cFacing, fish, species);
+        for (let i = 0; i < pattern.sides; i++) {
+          const j = (i + 1) % pattern.sides;
+          const tA = pattern.ringT[i], uA = pattern.ringU[i];
+          const tB = pattern.ringT[j], uB = pattern.ringU[j];
+          sampleSwimSpine(pose, tA, this.sample);
+          const wA = widthAt(art, tA) * length;
+          const ax = this.sample.x - this.sample.forwardY * uA * wA;
+          const ay = this.sample.y + this.sample.forwardX * uA * wA;
+          const fA = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
+          this.shadeSurface(this.colorB, r, g, b, tA, uA, fA, fish, species);
+          sampleSwimSpine(pose, tB, this.sample2);
+          const wB = widthAt(art, tB) * length;
+          const bx = this.sample2.x - this.sample2.forwardY * uB * wB;
+          const by = this.sample2.y + this.sample2.forwardX * uB * wB;
+          const fB = -this.sample2.forwardY * this.sunX + this.sample2.forwardX * this.sunY;
+          this.shadeSurface(this.colorC, r, g, b, tB, uB, fB, fish, species);
+          this.point(this.shapeBatch, fish, cx, cy, this.color, false);
+          this.point(this.shapeBatch, fish, ax, ay, this.colorB, false);
+          this.point(this.shapeBatch, fish, bx, by, this.colorC, false);
+        }
+      } else if (pattern.kind === "band") {
+        for (let i = 0; i < BAND_U.length - 1; i++) {
+          const u0 = BAND_U[i], u1 = BAND_U[i + 1];
+          const t0A = clamp(pattern.tStart + Math.abs(u0) * pattern.slant, 0.01, 0.99);
+          const t0B = clamp(pattern.tEnd + Math.abs(u0) * pattern.slant, 0.01, 0.99);
+          const t1A = clamp(pattern.tStart + Math.abs(u1) * pattern.slant, 0.01, 0.99);
+          const t1B = clamp(pattern.tEnd + Math.abs(u1) * pattern.slant, 0.01, 0.99);
+          sampleSwimSpine(pose, t0A, this.sample);
+          const w0A = widthAt(art, t0A) * length * u0;
+          const x0A = this.sample.x - this.sample.forwardY * w0A, y0A = this.sample.y + this.sample.forwardX * w0A;
+          this.shadeSurface(this.color, r, g, b, t0A, u0, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+
+          sampleSwimSpine(pose, t1A, this.sample);
+          const w1A = widthAt(art, t1A) * length * u1;
+          const x1A = this.sample.x - this.sample.forwardY * w1A, y1A = this.sample.y + this.sample.forwardX * w1A;
+          this.shadeSurface(this.colorB, r, g, b, t1A, u1, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+
+          sampleSwimSpine(pose, t1B, this.sample);
+          const w1B = widthAt(art, t1B) * length * u1;
+          const x1B = this.sample.x - this.sample.forwardY * w1B, y1B = this.sample.y + this.sample.forwardX * w1B;
+          this.shadeSurface(this.colorC, r, g, b, t1B, u1, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+
+          sampleSwimSpine(pose, t0B, this.sample);
+          const w0B = widthAt(art, t0B) * length * u0;
+          const x0B = this.sample.x - this.sample.forwardY * w0B, y0B = this.sample.y + this.sample.forwardX * w0B;
+          this.shadeSurface(this.colorD, r, g, b, t0B, u0, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+
+          this.point(this.shapeBatch, fish, x0A, y0A, this.color, false);
+          this.point(this.shapeBatch, fish, x1A, y1A, this.colorB, false);
+          this.point(this.shapeBatch, fish, x1B, y1B, this.colorC, false);
+          this.point(this.shapeBatch, fish, x0A, y0A, this.color, false);
+          this.point(this.shapeBatch, fish, x1B, y1B, this.colorC, false);
+          this.point(this.shapeBatch, fish, x0B, y0B, this.colorD, false);
+        }
+      } else {
+        sampleSwimSpine(pose, pattern.t, this.sample);
+        const {x, y, forwardX, forwardY} = this.sample;
+        const localW = widthAt(art, pattern.t) * length;
+        const rt = pattern.rt * length, ra = pattern.ra * localW;
+        const facing = -forwardY * this.sunX + forwardX * this.sunY;
+        for (const sign of pattern.mirror ? BOTH_SIDES : ONE_SIDE) {
+          const u = pattern.across * sign;
+          const cx = x - forwardY * u * localW, cy = y + forwardX * u * localW;
+          this.shadeSurface(this.color, r, g, b, pattern.t, u, facing, fish, species);
+          const fx = forwardX * rt, fy = forwardY * rt;
+          const nx = -forwardY * ra, ny = forwardX * ra;
+          this.point(this.shapeBatch, fish, cx + fx, cy + fy, this.color, false);
+          this.point(this.shapeBatch, fish, cx + nx, cy + ny, this.color, false);
+          this.point(this.shapeBatch, fish, cx - fx, cy - fy, this.color, false);
+          this.point(this.shapeBatch, fish, cx + fx, cy + fy, this.color, false);
+          this.point(this.shapeBatch, fish, cx - fx, cy - fy, this.color, false);
+          this.point(this.shapeBatch, fish, cx - nx, cy - ny, this.color, false);
+        }
+      }
+    }
+  }
+
+  private drawRidges(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies, slot: number): void {
     if (species.ridges.length === 0) return;
     const stroke = Math.sin(fish.swimPhase - 2);
     // A tall fin seen from above leans with the stroke and away from a turn, and each
     // fish rests a little to its own side, so the blade never collapses to a line.
-    const lean = clamp((slot % 2 === 0 ? 0.3 : -0.3) + stroke * (0.34 + fish.tailEffort * 0.26) - fish.turnBend * 0.7, -1, 1);
+    const lean = clamp((slot % 2 === 0 ? 0.26 : -0.26) + stroke * (0.28 + fish.tailEffort * 0.22) - fish.turnBend * 0.42, -0.88, 0.88);
     for (const ridge of species.ridges) {
-      this.color.copy(ridge.color); this.tint(this.color, fish.depth);
       for (const sign of ridge.art.mirror ? BOTH_SIDES : ONE_SIDE) {
         for (const triangle of ridge.triangles) {
           for (const vertex of triangle) {
@@ -435,7 +719,12 @@ export class SpeciesRenderer {
             const rear = ridge.span > 0 ? (t - ridge.from) / ridge.span : 0;
             const sway = stroke * ridge.art.sway * rear * 1.7;
             const reach = ridge.art.lean ? across * lean + Math.sign(across) * 0.007 : across;
-            sampleSwimSpine(fish, t, this.sample);
+            const crest = clamp(Math.abs(across) / ridge.maxAcross, 0, 1);
+            this.color.copy(ridge.color);
+            if (ridge.crestColor) this.color.lerp(ridge.crestColor, crest);
+            this.tint(this.color, fish.depth);
+            if (ridge.art.lean) this.color.lerp(WATER_TINT, crest * 0.1);
+            sampleSwimSpine(pose, t, this.sample);
             const out = (reach * sign + sway) * fish.bodyLength;
             const x = this.sample.x - this.sample.forwardY * out, y = this.sample.y + this.sample.forwardX * out;
             this.point(this.shapeBatch, fish, x, y, this.color, false);
@@ -446,65 +735,90 @@ export class SpeciesRenderer {
     }
   }
 
-  private drawMarks(fish: SpeciesBody, marks: readonly CompiledMark[], slot: number, gulp: number): void {
+  private drawMarks(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, marks: readonly CompiledMark[], slot: number, gulp: number): void {
     const length = fish.bodyLength;
-    for (const {art: mark, color} of marks) {
-      this.color.copy(color); this.tint(this.color, fish.depth);
+    for (const {art: mark, color, rimColor, glintColor} of marks) {
       for (const sign of mark.mirror ? BOTH_SIDES : ONE_SIDE) {
         // Fluid sacs swell with a gulp, breathe with the stroke, and lag behind a turn.
         const jiggle = mark.jiggle ?? 0;
         const breathe = 1 + jiggle * (Math.sin(fish.swimPhase * 0.5 + slot * 1.7 + sign * 0.7) * 0.055 + gulp * 0.05);
         const lag = jiggle * clamp(fish.angularVelocity, -2.9, 2.9) * 0.012;
-        sampleSwimSpine(fish, mark.t, this.sample);
+        sampleSwimSpine(pose, mark.t, this.sample);
         const {x, y, forwardX, forwardY} = this.sample;
         const out = (mark.across * sign - lag) * length;
         const cx = x - forwardY * out, cy = y + forwardX * out;
         const rt = mark.length * length * breathe, ra = mark.width * length * breathe;
+        this.color.copy(color).multiplyScalar(rimColor ? 1.04 : 1);
+        this.tint(this.color, fish.depth);
         for (let i = 0; i < mark.sides; i++) {
           const a = i / mark.sides * Math.PI * 2, b = (i + 1) / mark.sides * Math.PI * 2;
+          const dxA = forwardX * Math.cos(a) - forwardY * Math.sin(a);
+          const dyA = forwardY * Math.cos(a) + forwardX * Math.sin(a);
+          const dxB = forwardX * Math.cos(b) - forwardY * Math.sin(b);
+          const dyB = forwardY * Math.cos(b) + forwardX * Math.sin(b);
           const ax = cx + forwardX * Math.cos(a) * rt - forwardY * Math.sin(a) * ra;
           const ay = cy + forwardY * Math.cos(a) * rt + forwardX * Math.sin(a) * ra;
           const bx = cx + forwardX * Math.cos(b) * rt - forwardY * Math.sin(b) * ra;
           const by = cy + forwardY * Math.cos(b) * rt + forwardX * Math.sin(b) * ra;
+          if (rimColor) {
+            const litA = 1 + clamp(dxA * this.sunX + dyA * this.sunY, -1, 1) * 0.14;
+            const litB = 1 + clamp(dxB * this.sunX + dyB * this.sunY, -1, 1) * 0.14;
+            this.colorB.copy(rimColor).multiplyScalar(litA); this.tint(this.colorB, fish.depth);
+            this.colorC.copy(rimColor).multiplyScalar(litB); this.tint(this.colorC, fish.depth);
+          } else {
+            this.colorB.copy(this.color); this.colorC.copy(this.color);
+          }
           this.point(this.shapeBatch, fish, cx, cy, this.color, false);
-          this.point(this.shapeBatch, fish, ax, ay, this.color, false);
-          this.point(this.shapeBatch, fish, bx, by, this.color, false);
+          this.point(this.shapeBatch, fish, ax, ay, this.colorB, false);
+          this.point(this.shapeBatch, fish, bx, by, this.colorC, false);
           if (mark.shadow) {
             this.point(this.shadowBatch, fish, cx, cy, this.shadowColor, true);
             this.point(this.shadowBatch, fish, ax, ay, this.shadowColor, true);
             this.point(this.shadowBatch, fish, bx, by, this.shadowColor, true);
           }
         }
+        if (glintColor) {
+          this.colorD.copy(glintColor);
+          this.tint(this.colorD, fish.depth * 0.7);
+          const gx = cx + this.sunX * ra * 0.34, gy = cy + this.sunY * ra * 0.34;
+          const gr = Math.max(0.65, Math.min(rt, ra) * 0.34);
+          this.point(this.shapeBatch, fish, gx, gy - gr, this.colorD, false);
+          this.point(this.shapeBatch, fish, gx + gr, gy, this.colorD, false);
+          this.point(this.shapeBatch, fish, gx, gy + gr, this.colorD, false);
+          this.point(this.shapeBatch, fish, gx, gy - gr, this.colorD, false);
+          this.point(this.shapeBatch, fish, gx, gy + gr, this.colorD, false);
+          this.point(this.shapeBatch, fish, gx - gr, gy, this.colorD, false);
+        }
       }
     }
   }
 
-  private drawLines(fish: SpeciesBody, species: CompiledSpecies): void {
+  private drawLines(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies): void {
     for (const line of species.lines) {
       this.lineColor.copy(line.color); this.tint(this.lineColor, fish.depth);
       for (const sign of line.mirror ? BOTH_SIDES : ONE_SIDE) {
-        this.linePoint(fish, line.from[0], line.from, line.rigid, sign);
-        this.linePoint(fish, line.from[0], line.to, line.rigid, sign);
+        this.linePoint(fish, pose, line.from[0], line.from, line.rigid, sign);
+        this.linePoint(fish, pose, line.from[0], line.to, line.rigid, sign);
       }
     }
   }
 
-  private linePoint(fish: SpeciesBody, anchor: number, point: Vertex, rigid: boolean, sign: number): void {
+  private linePoint(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, anchor: number, point: Vertex, rigid: boolean, sign: number): void {
     if (rigid) {
-      membranePoint(fish, anchor, point[0], point[1] * sign, 0, this.sample);
+      membranePoint(pose, anchor, point[0], point[1] * sign, 0, this.sample);
       this.point(this.lineBatch, fish, this.sample.x, this.sample.y, this.lineColor, false);
     } else {
-      sampleSwimSpine(fish, point[0], this.sample);
+      sampleSwimSpine(pose, point[0], this.sample);
       const out = point[1] * sign * fish.bodyLength;
       this.point(this.lineBatch, fish, this.sample.x - this.sample.forwardY * out, this.sample.y + this.sample.forwardX * out, this.lineColor, false);
     }
   }
 
-  private drawEyes(fish: SpeciesBody, species: CompiledSpecies): void {
+  private drawEyes(fish: SpeciesBody, pose: typeof this.visualPose | SpeciesBody, species: CompiledSpecies): void {
     const {eye} = species.art, length = fish.bodyLength;
     const radius = Math.max(eye.minimum, length * eye.radius);
     this.color.copy(species.eye); this.tint(this.color, fish.depth * 0.6);
-    sampleSwimSpine(fish, eye.t, this.sample);
+    sampleSwimSpine(pose, eye.t, this.sample);
     const {x, y, forwardX, forwardY} = this.sample;
     this.lineColor.copy(WHITE); this.tint(this.lineColor, fish.depth);
     for (let side = -1; side <= 1; side += 2) {
