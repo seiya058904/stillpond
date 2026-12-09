@@ -205,8 +205,9 @@ export class LotusLeavesPass {
   });
   private leaves: LotusLeafMesh[] = [];
   private flowers: LotusFlowerMesh[] = [];
-  // Per-frame scratch: animated center of each built leaf.
+  // Per-frame scratch: animated center of each built leaf and active ripple snapshots.
   private leafCenters: Point[] = [];
+  private readonly surfaceRipples: { x: number; y: number; age: number; strength: number; lifetime: number; startRadius: number; expansionSpeed: number }[] = [];
 
   public constructor() {
     this.refreshConfig();
@@ -252,12 +253,24 @@ export class LotusLeavesPass {
     const visibleFlowerCount = LOTUS.visibleFlowerCount;
     const shadowOffset = LOTUS.shadow.offset;
     // Use the same expanding fronts as duckweed; larger leaves move less.
-    const surfaceRipples = (ripples?.instances ?? []).filter(r => r.alive && r.age >= 0).map(r => ({
-      x: r.center.x, y: r.center.y, age: r.age, strength: r.strength * (r.type === "rain" ? 0.12 : 1),
-      lifetime: RIPPLES.types[r.type].lifetime,
-      startRadius: RIPPLES.types[r.type].startRadius,
-      expansionSpeed: RIPPLES.types[r.type].expansionSpeed,
-    }));
+    const surfaceRipples = this.surfaceRipples;
+    let rippleCount = 0;
+    if (ripples) {
+      for (const r of ripples.instances) {
+        if (!r.alive || r.age < 0) continue;
+        const profile = RIPPLES.types[r.type];
+        const strength = r.strength * (r.type === "rain" ? 0.12 : 1);
+        let slot = surfaceRipples[rippleCount];
+        if (!slot) {
+          slot = { x: 0, y: 0, age: 0, strength: 0, lifetime: 0, startRadius: 0, expansionSpeed: 0 };
+          surfaceRipples.push(slot);
+        }
+        slot.x = r.center.x; slot.y = r.center.y; slot.age = r.age; slot.strength = strength;
+        slot.lifetime = profile.lifetime; slot.startRadius = profile.startRadius; slot.expansionSpeed = profile.expansionSpeed;
+        rippleCount += 1;
+      }
+    }
+    surfaceRipples.length = rippleCount;
 
     for (const [leafIndex, mesh] of this.leaves.entries()) {
       const visible = leafIndex < visibleLeafCount;
@@ -319,7 +332,11 @@ export class LotusLeavesPass {
       mesh.mesh.rotation.z = Math.sin(time * 0.12 + leaf.phase) * 0.04;
       // The bloom breathes very slightly, never in step with its neighbors.
       mesh.mesh.scale.setScalar(1 + Math.sin(time * 0.6 + leaf.phase * 2 + flowerIndex) * 0.022);
-      mesh.shadow.position.set(center.x + flower.offsetX + 1.3, center.y + flower.offsetY + 1.9, 0);
+      mesh.shadow.position.set(
+        center.x + flower.offsetX + 1.3 * shadowScale * shadowX,
+        center.y + flower.offsetY + 1.9 * shadowScale * shadowY,
+        0,
+      );
     }
   }
 

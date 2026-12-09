@@ -19,6 +19,7 @@ import {
   type RippleSystem,
   type RippleType,
 } from "./ripple-system";
+import type { SurfaceWeather } from "./weather-pass";
 
 const MAX_DUCKWEED_RIPPLES = 32;
 // When more ripples are alive than fit in the uniform array, keep these first.
@@ -228,6 +229,7 @@ export class DuckweedPass {
   public update(
     time: number,
     ripples?: RippleSystem | readonly RippleInstance[],
+    weather?: Readonly<SurfaceWeather>,
   ): void {
     if (DUCKWEED_PATCHES.length !== this.patchCount) this.rebuild();
 
@@ -242,7 +244,13 @@ export class DuckweedPass {
       0,
       this.highlightOffsets[visiblePatchCount] ?? 0,
     );
-    this.shadowOffset.value.set(DUCKWEED.shadow.offset.x, DUCKWEED.shadow.offset.y);
+    const shadowScale = weather?.shadowScale ?? 1;
+    const shadowX = -(weather?.lightDirection.x ?? -0.58) / 0.58;
+    const shadowY = (weather?.lightDirection.y ?? 0.82) / 0.82;
+    this.shadowOffset.value.set(
+      DUCKWEED.shadow.offset.x * shadowScale * shadowX,
+      DUCKWEED.shadow.offset.y * shadowScale * shadowY,
+    );
 
     for (let patchIndex = 0; patchIndex < visiblePatchCount; patchIndex += 1) {
       const patch = DUCKWEED_PATCHES[patchIndex];

@@ -9,10 +9,38 @@ interface PondAudio {
   abort: AbortController;
   source?: AudioBufferSourceNode;
 }
+/**
+ * Builds a seamless looping AudioBuffer by equal-power crossfading the final
+ * `fadeSeconds` onto the opening `fadeSeconds`. Eliminates sample discontinuity
+ * clicks (including AAC decoder padding) without altering the source asset.
+ */
+export function createSeamlessLoopBuffer(
+  context: Pick<AudioContext, "createBuffer">,
+  decoded: AudioBuffer,
+  fadeSeconds = 1.2,
+): AudioBuffer {
+  const { numberOfChannels, sampleRate, length } = decoded;
+  const fadeSamples = Math.min(Math.floor(sampleRate * fadeSeconds), Math.floor(length / 4));
+  if (fadeSamples <= 1 || length <= fadeSamples * 2) return decoded;
+  const outLength = length - fadeSamples;
+  const looped = context.createBuffer(numberOfChannels, outLength, sampleRate);
+  const halfPi = Math.PI * 0.5;
+  for (let ch = 0; ch < numberOfChannels; ch++) {
+    const src = decoded.getChannelData(ch);
+    const dst = looped.getChannelData(ch);
+    for (let i = 0; i < fadeSamples; i++) {
+      const p = i / fadeSamples;
+      dst[i] = src[i] * Math.sin(p * halfPi) + src[outLength + i] * Math.cos(p * halfPi);
+    }
+    dst.set(src.subarray(fadeSamples, outLength), fadeSamples);
+  }
+  return looped;
+}
+
 function release(current: PondAudio): void {
   current.abort.abort();
   current.context.onstatechange = null;
-  current.source?.stop();
+  try { current.source?.stop(); } catch { /* Already stopped or not started. */ }
   if (current.context.state !== "closed") void current.context.close().catch(() => undefined);
 }
 
@@ -51,6 +79,7 @@ export function usePondAudio() {
         publish(wanted.current ? "paused" : "off");
         const now = current.context.currentTime;
         current.gain.gain.cancelScheduledValues(now);
+        current.gain.gain.setValueAtTime(current.gain.gain.value, now);
         current.gain.gain.setTargetAtTime(0, now, AUDIO.toggleFadeSeconds / 6);
         if (inactive()) await current.context.suspend();
         else suspendTimer.current = setTimeout(() => {
@@ -63,6 +92,7 @@ export function usePondAudio() {
         if (!wanted.current || inactive()) { await current.context.suspend(); return; }
         const now = current.context.currentTime;
         current.gain.gain.cancelScheduledValues(now);
+        current.gain.gain.setValueAtTime(current.gain.gain.value, now);
         current.gain.gain.setTargetAtTime(AUDIO.ambient.volume, now, AUDIO.toggleFadeSeconds / 3);
         publish("playing");
       } else publish("loading");
@@ -98,10 +128,11 @@ export function usePondAudio() {
     try {
       const response = await fetch(`${import.meta.env.BASE_URL}${AUDIO.ambient.source}`, { signal: current.abort.signal });
       if (!response.ok) throw new Error("Audio unavailable");
-      const buffer = await current.context.decodeAudioData(await response.arrayBuffer());
+      const decoded = await current.context.decodeAudioData(await response.arrayBuffer());
       if (disposed.current || audio.current !== current) return;
       const source = current.context.createBufferSource();
-      source.buffer = buffer; source.loop = true; source.connect(current.gain); source.start();
+      source.buffer = createSeamlessLoopBuffer(current.context, decoded);
+      source.loop = true; source.connect(current.gain); source.start();
       current.source = source;
       await sync();
     } catch { fail(current); }

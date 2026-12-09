@@ -544,7 +544,7 @@ export class FishRenderer {
       previewIndex === null ? null : selectedFishIndex,
     );
     this.waterSurface.update(school, time, this.weather.surface);
-    this.duckweed.update(time, school.ripples);
+    this.duckweed.update(time, school.ripples, this.weather.surface);
     this.lotusLeaves.update(time, school.ripples, this.weather.surface);
     this.butterflies.update(time, this.weather.surface, school.ripples);
 
