@@ -91,6 +91,11 @@ their shorter double tails with fuller membranes and quieter fin rays.
 
 None of these are in the default pond. Add them under **Settings → All fish species**, where each row shows a small portrait of the fish it adds. What you add stays until you change it.
 
+<p align="center">
+  <img src="docs/promo/optional-species.png" width="100%" alt="Live in-game frames of all ten optional species in Stillpond: Sterlet, High-fin banded shark, American paddlefish, Shubunkin, Ranchu, Panda butterfly tail, Bubble eye, Golden orfe, White Cloud minnow, and Paradise fish" />
+</p>
+<p align="center"><sub>Live pond frames of all ten optional species in sunlit water (default pond stays unchanged until you invite them).</sub></p>
+
 | Size | Fish | Look for |
 | --- | --- | --- |
 | Large | **Sterlet** | A near-black back ruled by pale scute rows, a pointed rostrum, a shark tail |
