@@ -1,5 +1,93 @@
 # Natural Pond & Visual Ecology
 
+## Optional species — art, motion & runtime pass
+
+This iteration preserves the default pond (koi, Wakin, platinum butterfly koi and
+Medaka) and every saved species ID, limit and explicit zero count while upgrading
+the visual craft of all ten optional species, aligning plant shadows with weather
+lighting, smoothing the ambient river loop, and removing hot-path allocations.
+
+### Species artwork and pose refinements
+
+- **Smooth volumetric shading & organic patterns**: `SpeciesRenderer` and
+  `ShubunkinRenderer` replace flat per-cell shading with smooth per-vertex dorsal
+  curvature, directional sunlight and shimmer, and layer organic body patterns
+  (curved saddles, slanting chevron bands, sculpted bony scute diamonds) clipped
+  cleanly inside the silhouette. Settings portraits in `src/fish-glyphs.ts` render
+  from the same outlines and patterns.
+- **Render-only rigid rostrums & plump torsos**: Without altering shared `Koi` /
+  `School` steering, `SpeciesRenderer` keeps cartilaginous rostrums straight ahead
+  of the skull (`paddlefish`, `sterlet`) with smooth trailing-spine relaxation, and
+  keeps plump fancy-goldfish torsos (`ranchu`, `panda-butterfly`, `bubble-eye`)
+  rounded up front while concentrating wagging motion at the waist and peduncle.
+- **Species-by-species upgrades**:
+  - **Sterlet**: Deep overhaul — velvety olive-charcoal body, rigid pointed
+    rostrum with barbels, sculpted pearl-ivory scute diamonds (replacing harsh
+    dashed lines), crisp white-edged delta pectorals, solid peduncle join and
+    wider turning radius (`agility: 0.36`).
+  - **High-fin banded shark**: Deep overhaul — warm ivory-champagne and blush-rose
+    back crossed by three clean curved velvet-ink chevron bands, refined two-tone
+    leaning dorsal sail, pale-edged dark pectorals and symmetrical translucent
+    warm-ivory forked tail.
+  - **American paddlefish**: Deep overhaul — rigid translucent pearl-slate spoon
+    rostrum with subtle sensory stippling, cohesive blue-slate to silver body,
+    matching silver-slate opercular flaps and stately turning (`agility: 0.34`).
+  - **Panda butterfly tail**: Deep overhaul — luminous warm-porcelain body with
+    bold organic velvet-sumi saddles, integrated glossy telescope domes, and a
+    180°-spread silk butterfly tail (velvet-ink margin framing a glowing pearl
+    inner wing) without harsh wireframe rays.
+  - **Ranchu**: Deep refinement — three show-grade breeder coats (Sarasa red-and-
+    white, tiger-gold, Tancho red-cap) with organic curved saddles, rim-shaded
+    raspberry wen lobes, plump waddling pose and symmetrical tucked twin tail.
+  - **Bubble eye**: Deep refinement — translucent peach-amber water sacs with rim
+    shading and sun-oriented specular dew glints, richer tangerine-and-porcelain
+    calico coats and airy double fan tail.
+  - **Shubunkin**: Targeted polish — smooth volumetric nacreous slate-periwinkle
+    body, organic calico patches and ink flecks, translucent dorsal/pectoral
+    gradients, keeping `SHUBUNKIN_TAIL` and `membranePoint` motion unchanged.
+  - **Golden orfe**: Moderate refinement — sunlit apricot-gold to champagne flank
+    gradient, delicate bronze crown speckles and fuller caudal peduncle.
+  - **White Cloud minnow & Paradise fish**: Refined natural pond palettes
+    (bronze-olive/gold/carmine and terracotta/jade-cerulean) removing neon clash
+    while preserving exact Medaka geometry and movement.
+
+### Scene unity, audio and performance
+
+- **Weather-aligned shadows**: Lotus flower and duckweed shadows now follow
+  `weather.lightDirection` and `weather.shadowScale`, matching lotus leaves, fish
+  and butterflies across sunny, sunset and moonlight presets.
+- **Seamless river loop**: `createSeamlessLoopBuffer` in `src/use-pond-audio.ts`
+  applies a 1.2 s equal-power crossfade after Web Audio decoding, eliminating the
+  loop-seam step discontinuity without modifying `public/audio/ambient-river-v1.m4a`,
+  and anchors gain before scheduled fades.
+- **Zero-allocation hot paths**: Eliminated per-frame temporary vector/array
+  allocations in `src/tiny-fish.ts`, `src/tiny-fish-renderer.ts`, `src/school.ts`,
+  `src/fish-spine.ts`, `src/fish-renderer.ts` and `src/lotus-leaves.ts`, and cached
+  shared body/pattern vertices in `src/species-renderer.ts` and
+  `src/shubunkin-renderer.ts`.
+
+### Local acceptance, 2026-12-09
+
+Measured against baseline `cdd9d1a` on production builds using headless Chrome
+with real hardware WebGL2 (AMD Radeon RX 7900 XT / ANGLE D3D11, 1280×720 viewport,
+480×270 logical canvas, 60 fps cap, 2.5 s warmup + two 8 s samples per scene).
+Animation-frame callback CPU work time (`avg` / `P95` / `P99` in ms; zero intervals
+over 50 ms):
+
+| Scene | Baseline (`cdd9d1a`) | After (`662de3a`) |
+| --- | --- | --- |
+| Default pond | 0.54–0.55 / 1.6–1.7 / 1.8 | 0.49–0.50 / 1.5 / 1.6–1.7 |
+| Mixed optional (default + 2 of each) | 0.88–0.91 / 2.5–2.6 / 2.8–2.9 | 0.85–0.86 / 2.5 / 2.7–2.8 |
+| Max density (104 large/med + 20 shoals) | 1.86 / 5.2 / 5.5–5.7 (45.9 MB peak heap) | 1.79–1.80 / 5.0–6.0 / 5.3–6.4 (36.2 MB peak heap) |
+
+- `npm run verify`: 26 test files / 367 tests passed (Vitest duration dropped from
+  14.18 s to 8.06 s), `tsc` and `vite build` passed.
+- `npm run test:browser` (`QA_BROWSER_CHANNEL=chrome`): all three suites
+  (`browser-settings.mjs`, `browser-settings-ui.mjs`, `browser-interactions.mjs`)
+  passed on hardware WebGL2 with zero console errors or failed requests.
+- Physical iOS/Android devices and real-speaker subjective listening remain outside
+  this local automated environment.
+
 ## Optional species — local iteration
 
 The default pond no longer includes Shubunkin, and nine new species join them as fish
