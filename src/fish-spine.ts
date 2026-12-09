@@ -8,7 +8,8 @@ type SpinePose = Pick<Koi, "renderSpine" | "heading" | "bodyLength" | "turnBend"
 /** The head leads; each node follows the one before it, looser toward the tail. */
 export function followSpine(fish: Pick<Koi, "position" | "spine" | "heading" | "bodyLength">): void {
   const {spine} = fish, last = spine.length - 1;
-  spine[0] = { ...fish.position };
+  spine[0].x = fish.position.x;
+  spine[0].y = fish.position.y;
   const spacing = fish.bodyLength / last;
   for (let node = 1; node <= last; node += 1) {
     const leader = spine[node - 1], follower = spine[node];

@@ -7,13 +7,10 @@ import {
   type TinyFishSchoolSetting,
 } from "./config";
 import {
-  add,
   clamp,
   fromAngle,
   length,
   mul,
-  normalize,
-  perpendicular,
   sub,
   vec,
   wrapAngle,
@@ -208,162 +205,154 @@ export class TinyFishSchools {
 
   private updateSchool(range: TinySchoolRange, dt: number, time: number, avoid: readonly FishAvoidance[]): void {
     const TINY_FISH = this.config;
-    let center = vec();
-    let averageVelocity = vec();
-    for (let index = range.start; index < range.start + range.count; index += 1) {
-      center = add(center, this.fish[index].position);
-      averageVelocity = add(averageVelocity, this.fish[index].velocity);
+    const start = range.start, end = start + range.count, invCount = 1 / range.count;
+    let centerX = 0, centerY = 0, avgVx = 0, avgVy = 0;
+    for (let index = start; index < end; index += 1) {
+      const f = this.fish[index];
+      centerX += f.position.x; centerY += f.position.y;
+      avgVx += f.velocity.x; avgVy += f.velocity.y;
     }
-    center = mul(center, 1 / range.count);
-    averageVelocity = mul(averageVelocity, 1 / range.count);
-    const schoolForward = normalize(
-      averageVelocity,
-      fromAngle(range.setting.heading),
-    );
+    centerX *= invCount; centerY *= invCount;
+    avgVx *= invCount; avgVy *= invCount;
+    const avgSpeed = Math.hypot(avgVx, avgVy);
+    const schoolForwardX = avgSpeed > 0.0001 ? avgVx / avgSpeed : Math.cos(range.setting.heading);
+    const schoolForwardY = avgSpeed > 0.0001 ? avgVy / avgSpeed : Math.sin(range.setting.heading);
 
-    for (let index = range.start; index < range.start + range.count; index += 1) {
+    const neighbourRadius = TINY_FISH.neighbourRadius;
+    const separationRadius = TINY_FISH.separationRadius;
+    const wanderStrength = TINY_FISH.wanderStrength;
+    const cohesionStrength = TINY_FISH.cohesionStrength;
+    const alignmentStrength = TINY_FISH.alignmentStrength;
+    const separationStrength = TINY_FISH.separationStrength;
+    const swirlStrength = TINY_FISH.swirlStrength;
+    const edgeStrength = TINY_FISH.edgeStrength;
+    const margin = TINY_FISH.edgeMargin;
+    const edgeScale = margin > 0 ? margin : 1;
+    const speedVariation = TINY_FISH.speedVariation;
+    const fleeDirStrength = TINY_FISH.flee.directionStrength;
+    const fleeSchoolStrength = TINY_FISH.flee.schoolingStrength;
+    const fleeSpeed0 = TINY_FISH.flee.speed[0], fleeSpeedSpan = TINY_FISH.flee.speed[1] - fleeSpeed0;
+    const fleeImpulse = TINY_FISH.flee.initialImpulse * 0.2;
+    const maxTurnStep = TINY_FISH.maximumTurnRate * dt;
+    const response = 1 - Math.exp(-TINY_FISH.steeringResponse * dt);
+    const swirlDir = range.setting.swirlDirection;
+    const cycle = 9 + range.phase * 0.7;
+
+    for (let index = start; index < end; index += 1) {
       const fish = this.fish[index];
       if (fish.fleeDelay >= 0) {
         fish.fleeDelay -= dt;
         if (fish.fleeDelay <= 0) {
           fish.fleeDelay = -1;
           fish.fleeTime = fish.fleeDuration;
-          // The startle changes intent. Momentum and heading stay continuous.
         }
       }
 
-      let separation = vec();
-      let alignment = vec();
-      let cohesion = vec();
+      const px = fish.position.x, py = fish.position.y;
+      const vx = fish.velocity.x, vy = fish.velocity.y;
+      let sepX = 0, sepY = 0, aliX = 0, aliY = 0, cohX = 0, cohY = 0;
       let neighbours = 0;
-      for (let other = range.start; other < range.start + range.count; other += 1) {
+      for (let other = start; other < end; other += 1) {
         if (other === index) continue;
-        const offset = sub(fish.position, this.fish[other].position);
-        const distance = length(offset);
-        if (distance <= 0.001 || distance >= TINY_FISH.neighbourRadius) continue;
+        const o = this.fish[other];
+        const ox = px - o.position.x, oy = py - o.position.y;
+        const distance = Math.hypot(ox, oy);
+        if (distance <= 0.001 || distance >= neighbourRadius) continue;
         neighbours += 1;
-        cohesion = add(cohesion, this.fish[other].position);
-        alignment = add(alignment, normalize(this.fish[other].velocity));
-        if (distance < TINY_FISH.separationRadius) {
-          separation = add(
-            separation,
-            mul(
-              normalize(offset),
-              (TINY_FISH.separationRadius - distance) /
-                TINY_FISH.separationRadius,
-            ),
-          );
+        cohX += o.position.x; cohY += o.position.y;
+        const ovMag = Math.hypot(o.velocity.x, o.velocity.y);
+        if (ovMag > 0.0001) { const inv = 1 / ovMag; aliX += o.velocity.x * inv; aliY += o.velocity.y * inv; }
+        else { aliX += 1; }
+        if (distance < separationRadius) {
+          const weight = (separationRadius - distance) / separationRadius / distance;
+          sepX += ox * weight; sepY += oy * weight;
         }
       }
 
-      const forward = normalize(fish.velocity, schoolForward);
+      const currentSpeed = Math.hypot(vx, vy);
+      const fwdX = currentSpeed > 0.0001 ? vx / currentSpeed : schoolForwardX;
+      const fwdY = currentSpeed > 0.0001 ? vy / currentSpeed : schoolForwardY;
       // Medaka keep undulating in all three kinematic modes. A common school
       // cadence with individual response lag coordinates speed, not tail phase.
-      const cycle = 9 + range.phase * 0.7;
       const beat = ((time + range.phase * 5 + fish.phase * 0.16) % cycle) / cycle;
       fish.swimState = beat < 0.2 ? "accelerate" : beat < 0.8 ? "steady" : "decelerate";
       const socialResponse = fish.swimState === "steady" ? 1.4 : fish.swimState === "accelerate" ? 1 : 0.65;
       if (neighbours > 0) {
-        cohesion = normalize(
-          sub(mul(cohesion, 1 / neighbours), fish.position),
-          schoolForward,
-        );
-        alignment = normalize(alignment, schoolForward);
+        const invN = 1 / neighbours;
+        const dx = cohX * invN - px, dy = cohY * invN - py;
+        const dm = Math.hypot(dx, dy);
+        if (dm > 0.0001) { cohX = dx / dm; cohY = dy / dm; } else { cohX = schoolForwardX; cohY = schoolForwardY; }
+        const am = Math.hypot(aliX, aliY);
+        if (am > 0.0001) { aliX /= am; aliY /= am; } else { aliX = schoolForwardX; aliY = schoolForwardY; }
       } else {
-        cohesion = normalize(sub(center, fish.position), schoolForward);
-        alignment = schoolForward;
+        const dx = centerX - px, dy = centerY - py;
+        const dm = Math.hypot(dx, dy);
+        if (dm > 0.0001) { cohX = dx / dm; cohY = dy / dm; } else { cohX = schoolForwardX; cohY = schoolForwardY; }
+        aliX = schoolForwardX; aliY = schoolForwardY;
       }
 
-      const fromCenter = normalize(sub(fish.position, center), forward);
-      const swirl = mul(
-        perpendicular(fromCenter),
-        range.setting.swirlDirection,
-      );
+      const fcDx = px - centerX, fcDy = py - centerY;
+      const fcM = Math.hypot(fcDx, fcDy);
+      const fcX = fcM > 0.0001 ? fcDx / fcM : fwdX;
+      const fcY = fcM > 0.0001 ? fcDy / fcM : fwdY;
+      const swirlX = -fcY * swirlDir, swirlY = fcX * swirlDir;
       const wanderAngle =
-        Math.atan2(forward.y, forward.x) +
+        Math.atan2(fwdY, fwdX) +
         Math.sin(time * 0.62 + fish.phase + range.phase) * 0.58 +
         Math.sin(time * 0.19 + fish.phase * 1.7) * 0.31;
-      let steering = add(
-        mul(forward, 0.82),
-        mul(fromAngle(wanderAngle), TINY_FISH.wanderStrength),
-      );
-      steering = add(
-        steering,
-        mul(cohesion, TINY_FISH.cohesionStrength),
-      );
-      steering = add(
-        steering,
-        mul(alignment, TINY_FISH.alignmentStrength * socialResponse),
-      );
-      steering = add(
-        steering,
-        mul(separation, TINY_FISH.separationStrength),
-      );
-      steering = add(steering, mul(swirl, TINY_FISH.swirlStrength));
+      let steerX = fwdX * 0.82 + Math.cos(wanderAngle) * wanderStrength
+        + cohX * cohesionStrength + aliX * (alignmentStrength * socialResponse)
+        + sepX * separationStrength + swirlX * swirlStrength;
+      let steerY = fwdY * 0.82 + Math.sin(wanderAngle) * wanderStrength
+        + cohY * cohesionStrength + aliY * (alignmentStrength * socialResponse)
+        + sepY * separationStrength + swirlY * swirlStrength;
 
-      const edgeForce = vec();
-      const margin = TINY_FISH.edgeMargin;
-      // Zero disables the anticipatory margin, not finite boundary steering.
-      const edgeScale = margin > 0 ? margin : 1;
-      if (fish.position.x < margin) {
-        edgeForce.x += (margin - fish.position.x) / edgeScale;
-      }
-      if (fish.position.x > CANVAS_WIDTH - margin) {
-        edgeForce.x -=
-          (fish.position.x - (CANVAS_WIDTH - margin)) / edgeScale;
-      }
-      if (fish.position.y < margin) {
-        edgeForce.y += (margin - fish.position.y) / edgeScale;
-      }
-      if (fish.position.y > CANVAS_HEIGHT - margin) {
-        edgeForce.y -=
-          (fish.position.y - (CANVAS_HEIGHT - margin)) / edgeScale;
-      }
+      let edgeX = 0, edgeY = 0;
+      if (px < margin) edgeX += (margin - px) / edgeScale;
+      if (px > CANVAS_WIDTH - margin) edgeX -= (px - (CANVAS_WIDTH - margin)) / edgeScale;
+      if (py < margin) edgeY += (margin - py) / edgeScale;
+      if (py > CANVAS_HEIGHT - margin) edgeY -= (py - (CANVAS_HEIGHT - margin)) / edgeScale;
+
       let targetSpeed = fish.cruiseSpeed * (fish.swimState === "accelerate"
-        ? 1 + TINY_FISH.speedVariation * 0.6
-        : fish.swimState === "decelerate" ? Math.max(0.35, 1 - TINY_FISH.speedVariation) : 1);
+        ? 1 + speedVariation * 0.6
+        : fish.swimState === "decelerate" ? Math.max(0.35, 1 - speedVariation) : 1);
       if (fish.swimState === "steady" && neighbours > 0) {
-        targetSpeed += (length(averageVelocity) - targetSpeed) * 0.35;
+        targetSpeed += (avgSpeed - targetSpeed) * 0.35;
       }
       if (fish.fleeTime > 0) {
         fish.fleeTime = Math.max(0, fish.fleeTime - dt);
-        const away = normalize(sub(fish.position, this.callPoint), forward);
-        const schoolAway = normalize(sub(center, this.callPoint), away);
-        steering = add(
-          mul(away, TINY_FISH.flee.directionStrength),
-          mul(schoolAway, TINY_FISH.flee.schoolingStrength),
-        );
-        steering = add(
-          steering,
-          mul(alignment, TINY_FISH.flee.schoolingStrength),
-        );
-        steering = add(
-          steering,
-          mul(separation, TINY_FISH.separationStrength),
-        );
-        const fleeSpeed = TINY_FISH.flee.speed[0] + (TINY_FISH.flee.speed[1] - TINY_FISH.flee.speed[0]) * (0.5 + Math.sin(fish.phase) * 0.5);
-        targetSpeed += (fleeSpeed + TINY_FISH.flee.initialImpulse * 0.2 - targetSpeed)
-          * Math.min(1, fish.fleeTime / 0.55);
+        const adx = px - this.callPoint.x, ady = py - this.callPoint.y;
+        const am = Math.hypot(adx, ady);
+        const awayX = am > 0.0001 ? adx / am : fwdX;
+        const awayY = am > 0.0001 ? ady / am : fwdY;
+        const sdx = centerX - this.callPoint.x, sdy = centerY - this.callPoint.y;
+        const sm = Math.hypot(sdx, sdy);
+        const sAwayX = sm > 0.0001 ? sdx / sm : awayX;
+        const sAwayY = sm > 0.0001 ? sdy / sm : awayY;
+        steerX = awayX * fleeDirStrength + (sAwayX + aliX) * fleeSchoolStrength + sepX * separationStrength;
+        steerY = awayY * fleeDirStrength + (sAwayY + aliY) * fleeSchoolStrength + sepY * separationStrength;
+        const fleeSpeed = fleeSpeed0 + fleeSpeedSpan * (0.5 + Math.sin(fish.phase) * 0.5);
+        targetSpeed += (fleeSpeed + fleeImpulse - targetSpeed) * Math.min(1, fish.fleeTime / 0.55);
       }
-      steering = add(steering, mul(edgeForce, TINY_FISH.edgeStrength));
-      for (const population of avoid) steering = add(steering, population.avoidance(
-        fish.position.x + fish.velocity.x * 0.2, fish.position.y + fish.velocity.y * 0.2, fish.bodyWidth + 1,
-      ));
+      steerX += edgeX * edgeStrength;
+      steerY += edgeY * edgeStrength;
+      const lookX = px + vx * 0.2, lookY = py + vy * 0.2, avoidR = fish.bodyWidth + 1;
+      for (let a = 0; a < avoid.length; a++) {
+        const av = avoid[a].avoidance(lookX, lookY, avoidR);
+        steerX += av.x; steerY += av.y;
+      }
 
-      const desired = normalize(steering, forward);
-      const currentHeading = Math.atan2(fish.velocity.y, fish.velocity.x);
-      const desiredHeading = Math.atan2(desired.y, desired.x);
-      const headingStep = clamp(
-        wrapAngle(desiredHeading - currentHeading),
-        -TINY_FISH.maximumTurnRate * dt,
-        TINY_FISH.maximumTurnRate * dt,
-      );
-      const limitedDirection = fromAngle(currentHeading + headingStep);
-      const response = 1 - Math.exp(-TINY_FISH.steeringResponse * dt);
-      const currentSpeed = length(fish.velocity);
+      const steerMag = Math.hypot(steerX, steerY);
+      const desX = steerMag > 0.0001 ? steerX / steerMag : fwdX;
+      const desY = steerMag > 0.0001 ? steerY / steerMag : fwdY;
+      const currentHeading = Math.atan2(vy, vx);
+      const desiredHeading = Math.atan2(desY, desX);
+      const headingStep = clamp(wrapAngle(desiredHeading - currentHeading), -maxTurnStep, maxTurnStep);
+      const nextHeading = currentHeading + headingStep;
       const nextSpeed = currentSpeed + (targetSpeed - currentSpeed) * response;
-      fish.velocity = mul(limitedDirection, nextSpeed);
-      fish.position = add(fish.position, mul(fish.velocity, dt));
+      const nvx = Math.cos(nextHeading) * nextSpeed, nvy = Math.sin(nextHeading) * nextSpeed;
+      fish.velocity.x = nvx; fish.velocity.y = nvy;
+      fish.position.x = px + nvx * dt; fish.position.y = py + nvy * dt;
       fish.tailPhase += Math.PI * 2 * (2.8 + nextSpeed / Math.max(fish.bodyLength, 1) * 0.55) * dt;
     }
   }

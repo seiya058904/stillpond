@@ -13,13 +13,8 @@ import { ShubunkinPopulation } from "./shubunkin";
 import { createSmallShoals, SpeciesPopulations } from "./species";
 import type { FishAvoidance } from "./tiny-fish";
 import {
-  add,
   clamp,
-  fromAngle,
   length,
-  mul,
-  normalize,
-  perpendicular,
   sub,
   type Vec2,
   vec,
@@ -44,6 +39,11 @@ export class School {
   private random = new XorShift32();
   private target = vec(CANVAS_WIDTH * 0.5, CANVAS_HEIGHT * 0.5);
   private targetAge = 0;
+  private readonly activeAgents: Koi[] = [];
+  private readonly avoidBuffer: FishAvoidance[] = [];
+  private desiredX = new Float64Array(128);
+  private desiredY = new Float64Array(128);
+  private desiredSpeed = new Float64Array(128);
 
   public constructor() {
     this.fish.forEach((fish, index) => fish.reset(index, this.random));
@@ -51,10 +51,17 @@ export class School {
   }
 
   // All medium/large populations use the original koi behavior below.
-  private activeFish(): Koi[] {
-    return [...this.fish.slice(0, this.count), ...this.goldfish.fish.slice(0, this.goldfish.count),
-      ...this.butterflyKoi.fish.slice(0, this.butterflyKoi.count), ...this.shubunkin.fish.slice(0, this.shubunkin.count),
-      ...this.species.active()];
+  private activeFish(): readonly Koi[] {
+    const out = this.activeAgents;
+    out.length = 0;
+    for (let i = 0; i < this.count; i++) out.push(this.fish[i]);
+    for (let i = 0; i < this.goldfish.count; i++) out.push(this.goldfish.fish[i]);
+    for (let i = 0; i < this.butterflyKoi.count; i++) out.push(this.butterflyKoi.fish[i]);
+    for (let i = 0; i < this.shubunkin.count; i++) out.push(this.shubunkin.fish[i]);
+    for (const population of this.species.populations) {
+      for (let i = 0; i < population.count; i++) out.push(population.fish[i]);
+    }
+    return out;
   }
 
   private resetOrnamentalFish(): void {
@@ -182,9 +189,14 @@ export class School {
     }
 
     const agents = this.activeFish();
-    const desired: Vec2[] = [];
-    const desiredSpeed: number[] = [];
-    for (const [index, fish] of agents.entries()) {
+    const count = agents.length;
+    if (count > this.desiredX.length) {
+      this.desiredX = new Float64Array(count);
+      this.desiredY = new Float64Array(count);
+      this.desiredSpeed = new Float64Array(count);
+    }
+    for (let index = 0; index < count; index++) {
+      const fish = agents[index];
       fish.escapeTime = Math.max(0, fish.escapeTime - dt);
       fish.callDelay = Math.max(0, fish.callDelay - dt);
       if (this.targetActive && fish.respondedToCall) {
@@ -207,13 +219,15 @@ export class School {
       this.updateNaturalState(fish, dt);
       this.updateDepth(fish, dt);
       this.updateFeeding(fish, dt);
-      desired[index] = this.steeringFor(fish, agents, time);
-      desiredSpeed[index] = this.desiredSpeedFor(fish);
+      this.steeringFor(fish, agents, time, index);
+      this.desiredSpeed[index] = this.desiredSpeedFor(fish);
     }
-    for (const [index, fish] of agents.entries()) {
-      this.integrate(fish, desired[index], desiredSpeed[index], dt);
+    for (let index = 0; index < count; index++) {
+      this.integrate(agents[index], this.desiredX[index], this.desiredY[index], this.desiredSpeed[index], dt);
     }
-    const avoid: FishAvoidance[] = [this.goldfish, this.butterflyKoi, this.shubunkin];
+    const avoid = this.avoidBuffer;
+    avoid.length = 0;
+    avoid.push(this.goldfish, this.butterflyKoi, this.shubunkin);
     for (const population of this.species.populations) if (population.count > 0) avoid.push(population);
     this.tinyFish.update(dt, time, avoid);
     for (const shoals of this.smallSpecies) shoals.update(dt, time, avoid);
@@ -373,26 +387,29 @@ export class School {
     }
   }
 
-  private steeringFor(fish: Koi, agents: readonly Koi[], time: number): Vec2 {
-    const forward = fromAngle(fish.heading);
-    let steering = mul(forward, 0.95);
+  private steeringFor(fish: Koi, agents: readonly Koi[], time: number, outIndex: number): void {
+    const fwdX = Math.cos(fish.heading), fwdY = Math.sin(fish.heading);
+    let steerX = fwdX * 0.95, steerY = fwdY * 0.95;
 
     if (fish.state === SwimState.Pivot || fish.escapeTime > 0) {
-      steering = mul(fromAngle(fish.pivotHeading), 4.7);
+      steerX = Math.cos(fish.pivotHeading) * 4.7;
+      steerY = Math.sin(fish.pivotHeading) * 4.7;
     } else if (fish.state !== SwimState.Hover) {
       const wander =
         Math.sin(time * 0.29 + fish.wanderSeed) * 0.7 +
         Math.sin(time * 0.113 + fish.wanderSeed * 1.73) * 0.45;
-      steering = add(steering, mul(fromAngle(fish.heading + wander), 0.62));
+      steerX += Math.cos(fish.heading + wander) * 0.62;
+      steerY += Math.sin(fish.heading + wander) * 0.62;
     }
 
-    let separation = vec();
-    let alignment = vec();
-    let cohesion = vec();
+    let sepX = 0, sepY = 0, aliX = 0, aliY = 0, cohX = 0, cohY = 0;
     let neighbours = 0;
 
-    const aheadX = fish.position.x + fish.velocity.x * 0.2, aheadY = fish.position.y + fish.velocity.y * 0.2;
-    for (const other of agents) {
+    const px = fish.position.x, py = fish.position.y;
+    const aheadX = px + fish.velocity.x * 0.2, aheadY = py + fish.velocity.y * 0.2;
+    const count = agents.length;
+    for (let i = 0; i < count; i++) {
+      const other = agents[i];
       if (other === fish) continue;
       // A short look ahead softens avoidance before bodies overlap. Keep the
       // small, predictable O(n²) neighbourhood rather than adding an index.
@@ -400,50 +417,56 @@ export class School {
       const offsetY = aheadY - (other.position.y + other.velocity.y * 0.2);
       const distance = Math.hypot(offsetX, offsetY);
       if (distance > 0.001 && distance < 37) {
-        const offset = {x: offsetX, y: offsetY};
         neighbours += 1;
-        cohesion = add(cohesion, other.position);
-        alignment = add(alignment, normalize(other.velocity));
+        cohX += other.position.x; cohY += other.position.y;
+        const ovMag = Math.hypot(other.velocity.x, other.velocity.y);
+        if (ovMag > 0.0001) { const inv = 1 / ovMag; aliX += other.velocity.x * inv; aliY += other.velocity.y * inv; }
+        else { aliX += 1; }
         const personalSpace = 12 + (fish.bodyWidth + other.bodyWidth) * 0.65;
         if (distance < personalSpace) {
-          separation = add(separation, mul(normalize(offset), (personalSpace - distance) / personalSpace));
+          const weight = (personalSpace - distance) / personalSpace / distance;
+          sepX += offsetX * weight; sepY += offsetY * weight;
         }
       }
     }
 
     if (neighbours > 0) {
-      cohesion = normalize(sub(mul(cohesion, 1 / neighbours), fish.position), forward);
-      alignment = normalize(alignment, forward);
-      steering = add(steering, mul(cohesion, 0.25));
-      steering = add(steering, mul(alignment, 0.42));
-      steering = add(steering, mul(separation, 2.8));
+      const invN = 1 / neighbours;
+      const cdx = cohX * invN - px, cdy = cohY * invN - py;
+      const cm = Math.hypot(cdx, cdy);
+      if (cm > 0.0001) { cohX = cdx / cm; cohY = cdy / cm; } else { cohX = fwdX; cohY = fwdY; }
+      const am = Math.hypot(aliX, aliY);
+      if (am > 0.0001) { aliX /= am; aliY /= am; } else { aliX = fwdX; aliY = fwdY; }
+      steerX += cohX * 0.25 + aliX * 0.42 + sepX * 2.8;
+      steerY += cohY * 0.25 + aliY * 0.42 + sepY * 2.8;
     }
 
     const margin = 32;
-    const edgeForce = vec();
-    if (fish.position.x < margin) edgeForce.x += (margin - fish.position.x) / margin;
-    if (fish.position.x > CANVAS_WIDTH - margin) {
-      edgeForce.x -= (fish.position.x - (CANVAS_WIDTH - margin)) / margin;
-    }
-    if (fish.position.y < margin) edgeForce.y += (margin - fish.position.y) / margin;
-    if (fish.position.y > CANVAS_HEIGHT - margin) {
-      edgeForce.y -= (fish.position.y - (CANVAS_HEIGHT - margin)) / margin;
-    }
-    steering = add(steering, mul(edgeForce, 4.8));
+    let edgeX = 0, edgeY = 0;
+    if (px < margin) edgeX += (margin - px) / margin;
+    if (px > CANVAS_WIDTH - margin) edgeX -= (px - (CANVAS_WIDTH - margin)) / margin;
+    if (py < margin) edgeY += (margin - py) / margin;
+    if (py > CANVAS_HEIGHT - margin) edgeY -= (py - (CANVAS_HEIGHT - margin)) / margin;
+    steerX += edgeX * 4.8;
+    steerY += edgeY * 4.8;
 
     if (fish.callInfluence > 0.001) {
-      const toTarget = sub(this.target, fish.position);
-      const distance = length(toTarget);
+      const tdx = this.target.x - px, tdy = this.target.y - py;
+      const distance = Math.hypot(tdx, tdy);
       const orbitRadius = 12 + fish.bodyWidth * 1.5 + fish.reactivity * 7;
       const approach = clamp((distance - orbitRadius) / 22, 0, 1);
-      const direction = normalize(toTarget, forward);
+      const dirX = distance > 0.0001 ? tdx / distance : fwdX;
+      const dirY = distance > 0.0001 ? tdy / distance : fwdY;
       const orbitSign = Math.sin(fish.phaseOffset) < 0 ? -1 : 1;
       const radial = approach * 2.8 - clamp((orbitRadius - distance) / orbitRadius, 0, 1) * 1.4;
-      const orbit = add(mul(direction, radial), mul(perpendicular(direction), (1 - approach) * 1.65 * orbitSign));
-      steering = add(steering, mul(orbit, fish.callInfluence));
+      const tang = (1 - approach) * 1.65 * orbitSign;
+      steerX += (dirX * radial - dirY * tang) * fish.callInfluence;
+      steerY += (dirY * radial + dirX * tang) * fish.callInfluence;
     }
 
-    return normalize(steering, forward);
+    const sm = Math.hypot(steerX, steerY);
+    this.desiredX[outIndex] = sm > 0.0001 ? steerX / sm : fwdX;
+    this.desiredY[outIndex] = sm > 0.0001 ? steerY / sm : fwdY;
   }
 
   private desiredSpeedFor(fish: Koi): number {
@@ -453,7 +476,7 @@ export class School {
       fish.callResponseAge < chaseDuration;
     if (chasing) {
       const chaseFade = 1 - clamp(fish.callResponseAge / Math.max(chaseDuration, 0.01), 0, 1);
-      const arrival = clamp(length(sub(this.target, fish.position)) / 95, 0.16, 1);
+      const arrival = clamp(Math.hypot(this.target.x - fish.position.x, this.target.y - fish.position.y) / 95, 0.16, 1);
       const pursuit = (
         fish.maximumSpeed *
         (FISH.callResponse.chaseSpeedMultiplier +
@@ -464,7 +487,7 @@ export class School {
 
     let intention = fish.cruiseSpeed;
     if (fish.callInfluence > 0.001) {
-      const distance = length(sub(this.target, fish.position));
+      const distance = Math.hypot(this.target.x - fish.position.x, this.target.y - fish.position.y);
       const urgency = clamp(distance / 105, 0.2, 1);
       intention = fish.cruiseSpeed + (fish.maximumSpeed - fish.cruiseSpeed) * urgency * fish.callInfluence;
     }
@@ -483,8 +506,8 @@ export class School {
     }
   }
 
-  private integrate(fish: Koi, desired: Vec2, desiredSpeed: number, dt: number): void {
-    const desiredHeading = Math.atan2(desired.y, desired.x);
+  private integrate(fish: Koi, desiredX: number, desiredY: number, desiredSpeed: number, dt: number): void {
+    const desiredHeading = Math.atan2(desiredY, desiredX);
     const headingError = wrapAngle(desiredHeading - fish.heading);
     const pivoting = fish.state === SwimState.Pivot;
     const progress = clamp(fish.stateAge / fish.stateDuration, 0, 1);
@@ -541,8 +564,10 @@ export class School {
     const recoil = pivoting && progress > 0.62 ? Math.sin((progress - 0.62) / 0.38 * Math.PI) * 0.3 : 0;
     const desiredBend = clamp(headingError, -1, 1) * (pivoting ? bendPulse - recoil : 0.3);
     fish.turnBend += (desiredBend - fish.turnBend) * (1 - Math.exp(-9 * dt));
-    fish.velocity = mul(fromAngle(fish.heading), fish.speed);
-    fish.position = add(fish.position, mul(fish.velocity, dt));
+    fish.velocity.x = Math.cos(fish.heading) * fish.speed;
+    fish.velocity.y = Math.sin(fish.heading) * fish.speed;
+    fish.position.x += fish.velocity.x * dt;
+    fish.position.y += fish.velocity.y * dt;
 
     const beatRate = Math.PI * 2 * (0.55 + fish.speed / Math.max(fish.bodyLength, 1) * 1.25 + thrust * 0.35)
       * (0.55 + Math.min(fish.tailEffort, 1) * 0.45) * (0.92 + fish.reactivity * 0.15);

@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { TINY_FISH } from "./config";
-import { add, mul, normalize, perpendicular, type Vec2 } from "./math";
 import type { SmallSpeciesId } from "./settings/species";
 import { SMALL_SPECIES_PALETTES, type SmallSpeciesPalette } from "./species-art";
 import { SurfaceGeometryBatch } from "./surface-geometry";
@@ -27,6 +26,9 @@ const SHOAL_PALETTES: Record<SmallSpeciesId, readonly TinyFishPalette[]> = {
   "white-cloud": SMALL_SPECIES_PALETTES["white-cloud"].map(compilePalette),
   "paradise-fish": SMALL_SPECIES_PALETTES["paradise-fish"].map(compilePalette),
 };
+// Precomputed 5-segment eye unit circle for zero-allocation tiny-fish eyes.
+const EYE_COS = Array.from({ length: 6 }, (_, i) => Math.cos((i / 5) * Math.PI * 2));
+const EYE_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((i / 5) * Math.PI * 2));
 
 /** Medaka in another color: the same drawing, from the species' own palette. */
 export interface TinyFishShoals {
@@ -137,134 +139,94 @@ export class TinyFishRenderer {
 
   private drawFish(fish: TinyFishAgent, palettes: readonly TinyFishPalette[]): void {
     const palette = palettes[fish.palette % palettes.length];
-    const forward = normalize(fish.velocity);
-    const side = perpendicular(forward);
-    const shadowCenter = add(fish.position, TINY_FISH.shadow.offset);
+    const vm = Math.hypot(fish.velocity.x, fish.velocity.y);
+    const fx = vm > 0.0001 ? fish.velocity.x / vm : 1;
+    const fy = vm > 0.0001 ? fish.velocity.y / vm : 0;
+    const sx = -fy, sy = fx;
+    const px = fish.position.x, py = fish.position.y;
+    const len = fish.bodyLength, wid = fish.bodyWidth;
 
-    this.drawBody(
-      this.shadowBatch,
-      shadowCenter,
-      forward,
-      side,
-      fish,
-    );
-    this.drawBody(
-      this.shapeBatch,
-      fish.position,
-      forward,
-      side,
-      fish,
-      palette,
-    );
+    this.drawBody(this.shadowBatch, px + TINY_FISH.shadow.offset.x, py + TINY_FISH.shadow.offset.y, fx, fy, sx, sy, fish);
+    this.drawBody(this.shapeBatch, px, py, fx, fy, sx, sy, fish, palette);
 
-    const finRootForward = add(
-      fish.position,
-      mul(forward, fish.bodyLength * 0.02),
-    );
-    const finBack = add(
-      fish.position,
-      mul(forward, -fish.bodyLength * 0.18),
-    );
-    for (const direction of [-1, 1]) {
-      const finTip = add(
-        finRootForward,
-        mul(side, fish.bodyWidth * TINY_FISH.finReachScale * direction),
-      );
-      this.shapeBatch.triangle(
-        finRootForward,
-        finTip,
-        finBack,
-        palette.fin,
-      );
+    const finRootX = px + fx * len * 0.02, finRootY = py + fy * len * 0.02;
+    const finBackX = px - fx * len * 0.18, finBackY = py - fy * len * 0.18;
+    const finReach = wid * TINY_FISH.finReachScale;
+    const sb = this.shapeBatch;
+    for (let dir = -1; dir <= 1; dir += 2) {
+      sb.pointXY(finRootX, finRootY, palette.fin);
+      sb.pointXY(finRootX + sx * finReach * dir, finRootY + sy * finReach * dir, palette.fin);
+      sb.pointXY(finBackX, finBackY, palette.fin);
     }
 
-    const stripeFront = add(
-      fish.position,
-      mul(forward, fish.bodyLength * 0.08),
-    );
-    const stripeBack = add(
-      fish.position,
-      mul(forward, -fish.bodyLength * 0.09),
-    );
-    const stripeWidth = fish.bodyWidth * 0.2;
-    this.detailBatch.triangle(
-      add(stripeFront, mul(side, stripeWidth)),
-      add(stripeFront, mul(side, -stripeWidth)),
-      add(stripeBack, mul(side, -stripeWidth)),
-      palette.accent,
-    );
-    this.detailBatch.triangle(
-      add(stripeFront, mul(side, stripeWidth)),
-      add(stripeBack, mul(side, -stripeWidth)),
-      add(stripeBack, mul(side, stripeWidth)),
-      palette.accent,
-    );
+    const sfX = px + fx * len * 0.08, sfY = py + fy * len * 0.08;
+    const sbX = px - fx * len * 0.09, sbY = py - fy * len * 0.09;
+    const sw = wid * 0.2;
+    const swX = sx * sw, swY = sy * sw;
+    const db = this.detailBatch;
+    db.pointXY(sfX + swX, sfY + swY, palette.accent);
+    db.pointXY(sfX - swX, sfY - swY, palette.accent);
+    db.pointXY(sbX - swX, sbY - swY, palette.accent);
+    db.pointXY(sfX + swX, sfY + swY, palette.accent);
+    db.pointXY(sbX - swX, sbY - swY, palette.accent);
+    db.pointXY(sbX + swX, sbY + swY, palette.accent);
 
-    const eyeForward = add(
-      fish.position,
-      mul(forward, fish.bodyLength * 0.31),
-    );
-    for (const direction of [-1, 1]) {
-      this.detailBatch.circle(
-        add(eyeForward, mul(side, fish.bodyWidth * 0.58 * direction)),
-        TINY_FISH.eyeRadius,
-        palette.eye,
-        5,
-      );
+    const efX = px + fx * len * 0.31, efY = py + fy * len * 0.31;
+    const eyeOff = wid * 0.58, eyeR = TINY_FISH.eyeRadius;
+    for (let dir = -1; dir <= 1; dir += 2) {
+      const ecx = efX + sx * eyeOff * dir, ecy = efY + sy * eyeOff * dir;
+      for (let i = 0; i < 5; i++) {
+        db.pointXY(ecx, ecy, palette.eye);
+        db.pointXY(ecx + EYE_COS[i] * eyeR, ecy + EYE_SIN[i] * eyeR, palette.eye);
+        db.pointXY(ecx + EYE_COS[i + 1] * eyeR, ecy + EYE_SIN[i + 1] * eyeR, palette.eye);
+      }
     }
   }
 
   private drawBody(
     batch: SurfaceGeometryBatch,
-    center: Vec2,
-    forward: Vec2,
-    side: Vec2,
+    cx: number,
+    cy: number,
+    fx: number,
+    fy: number,
+    sx: number,
+    sy: number,
     fish: TinyFishAgent,
     palette?: TinyFishPalette,
   ): void {
-    const nose = add(center, mul(forward, fish.bodyLength * 0.5));
-    const frontLeft = add(
-      add(center, mul(forward, fish.bodyLength * 0.16)),
-      mul(side, fish.bodyWidth),
-    );
-    const frontRight = add(
-      add(center, mul(forward, fish.bodyLength * 0.16)),
-      mul(side, -fish.bodyWidth),
-    );
-    const undulation = Math.sin(fish.tailPhase - 0.8) * fish.bodyWidth * 0.2;
-    const backLeft = add(
-      add(center, mul(forward, -fish.bodyLength * 0.34)),
-      mul(side, fish.bodyWidth * 0.48 + undulation),
-    );
-    const backRight = add(
-      add(center, mul(forward, -fish.bodyLength * 0.34)),
-      mul(side, -fish.bodyWidth * 0.48 + undulation),
-    );
-    const tailRoot = add(add(center, mul(forward, -fish.bodyLength * 0.44)), mul(side, undulation * 1.5));
+    const len = fish.bodyLength, wid = fish.bodyWidth;
+    const noseX = cx + fx * len * 0.5, noseY = cy + fy * len * 0.5;
+    const frontX = cx + fx * len * 0.16, frontY = cy + fy * len * 0.16;
+    const flX = frontX + sx * wid, flY = frontY + sy * wid;
+    const frX = frontX - sx * wid, frY = frontY - sy * wid;
+    const undulation = Math.sin(fish.tailPhase - 0.8) * wid * 0.2;
+    const backX = cx - fx * len * 0.34, backY = cy - fy * len * 0.34;
+    const blOff = wid * 0.48 + undulation, brOff = -wid * 0.48 + undulation;
+    const blX = backX + sx * blOff, blY = backY + sy * blOff;
+    const brX = backX + sx * brOff, brY = backY + sy * brOff;
+    const trX = cx - fx * len * 0.44 + sx * undulation * 1.5;
+    const trY = cy - fy * len * 0.44 + sy * undulation * 1.5;
+
     const bodyColor = palette?.body;
     const frontColor = palette?.light;
-    batch.triangle(nose, frontLeft, center, frontColor);
-    batch.triangle(nose, center, frontRight, frontColor);
-    batch.triangle(frontLeft, backLeft, center, bodyColor);
-    batch.triangle(center, backLeft, backRight, bodyColor);
-    batch.triangle(center, backRight, frontRight, bodyColor);
-    batch.triangle(backLeft, tailRoot, backRight, bodyColor);
+    batch.pointXY(noseX, noseY, frontColor); batch.pointXY(flX, flY, frontColor); batch.pointXY(cx, cy, frontColor);
+    batch.pointXY(noseX, noseY, frontColor); batch.pointXY(cx, cy, frontColor); batch.pointXY(frX, frY, frontColor);
+    batch.pointXY(flX, flY, bodyColor); batch.pointXY(blX, blY, bodyColor); batch.pointXY(cx, cy, bodyColor);
+    batch.pointXY(cx, cy, bodyColor); batch.pointXY(blX, blY, bodyColor); batch.pointXY(brX, brY, bodyColor);
+    batch.pointXY(cx, cy, bodyColor); batch.pointXY(brX, brY, bodyColor); batch.pointXY(frX, frY, bodyColor);
+    batch.pointXY(blX, blY, bodyColor); batch.pointXY(trX, trY, bodyColor); batch.pointXY(brX, brY, bodyColor);
 
-    const tailLength = fish.bodyLength * TINY_FISH.tailLengthScale;
-    const tailSwing = Math.sin(fish.tailPhase) * fish.bodyWidth * 0.44;
-    const tailCenter = add(
-      add(tailRoot, mul(forward, -tailLength)),
-      mul(side, tailSwing),
-    );
-    const tailHalfWidth = fish.bodyWidth * TINY_FISH.tailWidthScale;
-    const upper = add(tailCenter, mul(side, tailHalfWidth));
-    const lower = add(tailCenter, mul(side, -tailHalfWidth));
-    const notch = add(
-      add(tailRoot, mul(forward, -tailLength * 0.94)),
-      mul(side, tailSwing * 0.44),
-    );
+    const tailLength = len * TINY_FISH.tailLengthScale;
+    const tailSwing = Math.sin(fish.tailPhase) * wid * 0.44;
+    const tcX = trX - fx * tailLength + sx * tailSwing;
+    const tcY = trY - fy * tailLength + sy * tailSwing;
+    const tailHalfWidth = wid * TINY_FISH.tailWidthScale;
+    const upX = tcX + sx * tailHalfWidth, upY = tcY + sy * tailHalfWidth;
+    const loX = tcX - sx * tailHalfWidth, loY = tcY - sy * tailHalfWidth;
+    const notchX = trX - fx * tailLength * 0.94 + sx * tailSwing * 0.44;
+    const notchY = trY - fy * tailLength * 0.94 + sy * tailSwing * 0.44;
     const tailColor = palette?.fin;
-    batch.triangle(tailRoot, upper, notch, tailColor);
-    batch.triangle(tailRoot, notch, lower, tailColor);
+    batch.pointXY(trX, trY, tailColor); batch.pointXY(upX, upY, tailColor); batch.pointXY(notchX, notchY, tailColor);
+    batch.pointXY(trX, trY, tailColor); batch.pointXY(notchX, notchY, tailColor); batch.pointXY(loX, loY, tailColor);
   }
 }

@@ -15,16 +15,7 @@ import {
 } from "./fish-appearance";
 import { Koi, SwimState } from "./koi";
 import { LotusLeavesPass } from "./lotus-leaves";
-import {
-  add,
-  fromAngle,
-  lerp,
-  mul,
-  normalize,
-  perpendicular,
-  sub,
-  type Vec2,
-} from "./math";
+import { type Vec2 } from "./math";
 import { PondBedPass } from "./pond-bed";
 import { School } from "./school";
 import { SurfaceDisturbancePass } from "./surface-disturbance";
@@ -121,14 +112,14 @@ class GeometryBatch {
     this.previewScale = scale;
   }
 
-  public point(point: Vec2, color: THREE.Color = DEFAULT_COLOR): void {
+  public pointXY(x: number, y: number, color: THREE.Color = DEFAULT_COLOR): void {
     if (this.cursor + 3 > this.values.length) return;
     this.values[this.cursor] = this.previewOrigin
-      ? CANVAS_WIDTH * 0.5 + (point.x - this.previewOrigin.x) * this.previewScale
-      : point.x;
+      ? CANVAS_WIDTH * 0.5 + (x - this.previewOrigin.x) * this.previewScale
+      : x;
     this.values[this.cursor + 1] = this.previewOrigin
-      ? CANVAS_HEIGHT * 0.5 + (point.y - this.previewOrigin.y) * this.previewScale
-      : point.y;
+      ? CANVAS_HEIGHT * 0.5 + (y - this.previewOrigin.y) * this.previewScale
+      : y;
     this.values[this.cursor + 2] = 0;
     if (this.colorValues) {
       this.colorValues[this.cursor] = color.r;
@@ -138,60 +129,74 @@ class GeometryBatch {
     this.cursor += 3;
   }
 
-  public triangle(a: Vec2, b: Vec2, c: Vec2, color: THREE.Color = DEFAULT_COLOR): void {
-    this.point(a, color);
-    this.point(b, color);
-    this.point(c, color);
+  public point(point: Vec2, color: THREE.Color = DEFAULT_COLOR): void {
+    this.pointXY(point.x, point.y, color);
+  }
+
+  public triangleXY(
+    ax: number, ay: number, bx: number, by: number, cx: number, cy: number,
+    color: THREE.Color = DEFAULT_COLOR,
+  ): void {
+    this.pointXY(ax, ay, color);
+    this.pointXY(bx, by, color);
+    this.pointXY(cx, cy, color);
   }
 
   public line(a: Vec2, b: Vec2, color: THREE.Color = DEFAULT_COLOR): void {
-    this.point(a, color);
-    this.point(b, color);
+    this.pointXY(a.x, a.y, color);
+    this.pointXY(b.x, b.y, color);
   }
 
-  public circle(
-    center: Vec2,
+  public circleXY(
+    cx: number, cy: number,
     radius: number,
     color: THREE.Color = DEFAULT_COLOR,
     segments = 12,
   ): void {
+    const step = (Math.PI * 2) / segments;
     for (let index = 0; index < segments; index += 1) {
-      const angleA = (index / segments) * Math.PI * 2;
-      const angleB = ((index + 1) / segments) * Math.PI * 2;
-      this.triangle(
-        center,
-        add(center, mul(fromAngle(angleA), radius)),
-        add(center, mul(fromAngle(angleB), radius)),
-        color,
-      );
+      const angleA = index * step;
+      const angleB = (index + 1) * step;
+      this.pointXY(cx, cy, color);
+      this.pointXY(cx + Math.cos(angleA) * radius, cy + Math.sin(angleA) * radius, color);
+      this.pointXY(cx + Math.cos(angleB) * radius, cy + Math.sin(angleB) * radius, color);
     }
   }
 
-  public ellipse(
-    center: Vec2,
-    forward: Vec2,
-    normal: Vec2,
+  public ellipseXY(
+    cx: number, cy: number,
+    fx: number, fy: number,
+    nx: number, ny: number,
     forwardRadius: number,
     sideRadius: number,
     color: THREE.Color,
     phase: number,
     segments = 10,
   ): void {
-    const pointAt = (angle: number): Vec2 => {
-      const wobble =
-        1 +
-        Math.sin(angle * 3 + phase) * 0.08 +
-        Math.cos(angle * 2 - phase * 0.7) * 0.045;
-      return add(
-        add(center, mul(forward, Math.cos(angle) * forwardRadius * wobble)),
-        mul(normal, Math.sin(angle) * sideRadius * wobble),
-      );
-    };
-
-    for (let index = 0; index < segments; index += 1) {
-      const angleA = (index / segments) * Math.PI * 2;
-      const angleB = ((index + 1) / segments) * Math.PI * 2;
-      this.triangle(center, pointAt(angleA), pointAt(angleB), color);
+    const step = (Math.PI * 2) / segments;
+    let prevX = 0, prevY = 0, firstX = 0, firstY = 0;
+    for (let index = 0; index <= segments; index += 1) {
+      const angle = index === segments ? 0 : index * step;
+      let px: number, py: number;
+      if (index === segments) {
+        px = firstX; py = firstY;
+      } else {
+        const wobble =
+          1 +
+          Math.sin(angle * 3 + phase) * 0.08 +
+          Math.cos(angle * 2 - phase * 0.7) * 0.045;
+        const f = Math.cos(angle) * forwardRadius * wobble;
+        const s = Math.sin(angle) * sideRadius * wobble;
+        px = cx + fx * f + nx * s;
+        py = cy + fy * f + ny * s;
+        if (index === 0) { firstX = px; firstY = py; }
+      }
+      if (index > 0) {
+        this.pointXY(cx, cy, color);
+        this.pointXY(prevX, prevY, color);
+        this.pointXY(px, py, color);
+      }
+      prevX = px; prevY = py;
     }
   }
 
@@ -260,6 +265,12 @@ export class FishRenderer {
   private readonly shadowStrengthColor = new THREE.Color();
   private readonly glintColor = new THREE.Color();
   private readonly targetFishShadowColor = new THREE.Color(FISH.shadow.color);
+  private readonly koiLeftX = new Float64Array(SPINE_NODES);
+  private readonly koiLeftY = new Float64Array(SPINE_NODES);
+  private readonly koiRightX = new Float64Array(SPINE_NODES);
+  private readonly koiRightY = new Float64Array(SPINE_NODES);
+  private shadowOffsetX = 0;
+  private shadowOffsetY = 0;
   private previousAppearanceTime = -1;
   private currentVisualDepth = 0;
   private previewFamilyIndex: number | null = null;
@@ -621,245 +632,188 @@ export class FishRenderer {
     );
   }
 
-  private addShadowTriangle(a: Vec2, b: Vec2, c: Vec2): void {
-    const shadowOffset = {
-      x:
-        FISH.shadow.offset.x * this.weather.surface.shadowScale * -this.weather.surface.lightDirection.x / 0.58 +
-        FISH.shadow.depthOffset.x * this.currentVisualDepth,
-      y:
-        FISH.shadow.offset.y * this.weather.surface.shadowScale * this.weather.surface.lightDirection.y / 0.82 +
-        FISH.shadow.depthOffset.y * this.currentVisualDepth,
-    };
+  private updateKoiShadowState(): void {
+    this.shadowOffsetX =
+      FISH.shadow.offset.x * this.weather.surface.shadowScale * -this.weather.surface.lightDirection.x / 0.58 +
+      FISH.shadow.depthOffset.x * this.currentVisualDepth;
+    this.shadowOffsetY =
+      FISH.shadow.offset.y * this.weather.surface.shadowScale * this.weather.surface.lightDirection.y / 0.82 +
+      FISH.shadow.depthOffset.y * this.currentVisualDepth;
     const opacity =
       FISH.shadow.surfaceOpacity +
       (FISH.shadow.deepOpacity - FISH.shadow.surfaceOpacity) *
         this.currentVisualDepth;
-    this.shadowStrengthColor.setRGB(
-      opacity,
-      opacity,
-      opacity,
-    );
-    this.shadowTriangles.triangle(
-      add(a, shadowOffset),
-      add(b, shadowOffset),
-      add(c, shadowOffset),
-      this.shadowStrengthColor,
-    );
+    this.shadowStrengthColor.setRGB(opacity, opacity, opacity);
   }
 
-  private addShadowCircle(center: Vec2, radius: number): void {
-    const shadowOffset = {
-      x:
-        FISH.shadow.offset.x * this.weather.surface.shadowScale * -this.weather.surface.lightDirection.x / 0.58 +
-        FISH.shadow.depthOffset.x * this.currentVisualDepth,
-      y:
-        FISH.shadow.offset.y * this.weather.surface.shadowScale * this.weather.surface.lightDirection.y / 0.82 +
-        FISH.shadow.depthOffset.y * this.currentVisualDepth,
-    };
-    const opacity =
-      FISH.shadow.surfaceOpacity +
-      (FISH.shadow.deepOpacity - FISH.shadow.surfaceOpacity) *
-        this.currentVisualDepth;
-    this.shadowStrengthColor.setRGB(
-      opacity,
-      opacity,
-      opacity,
-    );
-    this.shadowTriangles.circle(
-      add(center, shadowOffset),
-      radius,
-      this.shadowStrengthColor,
-    );
-  }
-
-  private silhouetteTriangle(
-    a: Vec2,
-    b: Vec2,
-    c: Vec2,
+  private silhouetteTriangleXY(
+    ax: number, ay: number, bx: number, by: number, cx: number, cy: number,
     color: THREE.Color,
   ): void {
-    this.addShadowTriangle(a, b, c);
-    this.outerTriangles.triangle(a, b, c, color);
+    const ox = this.shadowOffsetX, oy = this.shadowOffsetY;
+    this.shadowTriangles.triangleXY(ax + ox, ay + oy, bx + ox, by + oy, cx + ox, cy + oy, this.shadowStrengthColor);
+    this.outerTriangles.triangleXY(ax, ay, bx, by, cx, cy, color);
   }
 
-  private silhouetteCircle(center: Vec2, radius: number, color: THREE.Color): void {
-    this.addShadowCircle(center, radius);
-    this.outerTriangles.circle(center, radius, color);
+  private silhouetteCircleXY(cx: number, cy: number, radius: number, color: THREE.Color): void {
+    this.shadowTriangles.circleXY(cx + this.shadowOffsetX, cy + this.shadowOffsetY, radius, this.shadowStrengthColor);
+    this.outerTriangles.circleXY(cx, cy, radius, color);
   }
 
   private drawKoi(fish: Koi, appearance: FishAppearance): void {
     this.currentVisualDepth = this.visualDepth(fish.depth);
-    const left: Vec2[] = [];
-    const right: Vec2[] = [];
+    this.updateKoiShadowState();
+    const leftX = this.koiLeftX, leftY = this.koiLeftY, rightX = this.koiRightX, rightY = this.koiRightY;
+    const spine = fish.renderSpine;
+    const headCos = Math.cos(fish.heading), headSin = Math.sin(fish.heading);
 
     for (let node = 0; node < SPINE_NODES; node += 1) {
       const previous = Math.max(0, node - 1);
       const next = Math.min(SPINE_NODES - 1, node + 1);
-      const tangent = normalize(
-        sub(fish.renderSpine[previous], fish.renderSpine[next]),
-        fromAngle(fish.heading),
-      );
-      const normal = perpendicular(tangent);
+      const dx = spine[previous].x - spine[next].x, dy = spine[previous].y - spine[next].y;
+      const mag = Math.hypot(dx, dy);
+      const tx = mag > 0.0001 ? dx / mag : headCos;
+      const ty = mag > 0.0001 ? dy / mag : headSin;
+      const nx = -ty, ny = tx;
       const halfWidth = this.widthAt(fish, node);
-      left[node] = add(fish.renderSpine[node], mul(normal, halfWidth));
-      right[node] = add(fish.renderSpine[node], mul(normal, -halfWidth));
+      leftX[node] = spine[node].x + nx * halfWidth;
+      leftY[node] = spine[node].y + ny * halfWidth;
+      rightX[node] = spine[node].x - nx * halfWidth;
+      rightY[node] = spine[node].y - ny * halfWidth;
     }
 
-    const pectoralFront = 3;
-    const pectoralCenter = 4;
-    const pectoralBack = 6;
-    const pectoralTangent = normalize(
-      sub(fish.renderSpine[pectoralCenter - 1], fish.renderSpine[pectoralCenter + 1]),
-      fromAngle(fish.heading),
-    );
-    const pectoralNormal = perpendicular(pectoralTangent);
-    const gulpProgress =
-      fish.gulpAnimation / Math.max(FISH.feeding.animationDurationSeconds, 0.001);
+    const pectoralFront = 3, pectoralCenter = 4, pectoralBack = 6;
+    const pdx = spine[pectoralCenter - 1].x - spine[pectoralCenter + 1].x;
+    const pdy = spine[pectoralCenter - 1].y - spine[pectoralCenter + 1].y;
+    const pmag = Math.hypot(pdx, pdy);
+    const ptx = pmag > 0.0001 ? pdx / pmag : headCos;
+    const pty = pmag > 0.0001 ? pdy / pmag : headSin;
+    const pnx = -pty, pny = ptx;
+    const gulpProgress = fish.gulpAnimation / Math.max(FISH.feeding.animationDurationSeconds, 0.001);
     const gulpPaddle = Math.sin(Math.PI * gulpProgress) * 0.85;
     const paddleActivity =
-      (fish.state === SwimState.Hover ? 1 : fish.state === SwimState.Pivot ? 0.85 : 0.45)
-      + gulpPaddle;
-    const finPulse =
-      0.82 +
-        paddleActivity * 0.25 * Math.sin(fish.finPhase);
-    // The two pectorals row alternately; a turn opens the inside fin as a brake.
+      (fish.state === SwimState.Hover ? 1 : fish.state === SwimState.Pivot ? 0.85 : 0.45) + gulpPaddle;
+    const finPulse = 0.82 + paddleActivity * 0.25 * Math.sin(fish.finPhase);
     const leftPulse = 0.82 + paddleActivity * 0.25 * Math.sin(fish.finPhase);
     const rightPulse = 0.82 + paddleActivity * 0.25 * Math.sin(fish.finPhase + Math.PI);
     const leftReach = fish.bodyWidth * (0.55 + paddleActivity * 0.25 + Math.max(0, -fish.angularVelocity) * 0.16) * leftPulse;
     const rightReach = fish.bodyWidth * (0.55 + paddleActivity * 0.25 + Math.max(0, fish.angularVelocity) * 0.16) * rightPulse;
-    const leftPectoral = add(
-      add(left[pectoralCenter], mul(pectoralNormal, leftReach)),
-      mul(pectoralTangent, -fish.bodyWidth * 0.22),
-    );
-    const rightPectoral = add(
-      add(right[pectoralCenter], mul(pectoralNormal, -rightReach)),
-      mul(pectoralTangent, -fish.bodyWidth * 0.22),
-    );
-    this.silhouetteTriangle(
-      left[pectoralFront],
-      leftPectoral,
-      left[pectoralBack],
+    const backShift = -fish.bodyWidth * 0.22;
+    this.silhouetteTriangleXY(
+      leftX[pectoralFront], leftY[pectoralFront],
+      leftX[pectoralCenter] + pnx * leftReach + ptx * backShift,
+      leftY[pectoralCenter] + pny * leftReach + pty * backShift,
+      leftX[pectoralBack], leftY[pectoralBack],
       appearance.fin,
     );
-    this.silhouetteTriangle(
-      right[pectoralFront],
-      right[pectoralBack],
-      rightPectoral,
+    this.silhouetteTriangleXY(
+      rightX[pectoralFront], rightY[pectoralFront],
+      rightX[pectoralBack], rightY[pectoralBack],
+      rightX[pectoralCenter] - pnx * rightReach + ptx * backShift,
+      rightY[pectoralCenter] - pny * rightReach + pty * backShift,
       appearance.fin,
     );
 
-    const pelvicFront = 7;
-    const pelvicCenter = 8;
-    const pelvicBack = 9;
-    const pelvicTangent = normalize(
-      sub(fish.renderSpine[pelvicCenter - 1], fish.renderSpine[pelvicCenter + 1]),
-      fromAngle(fish.heading),
-    );
-    const pelvicNormal = perpendicular(pelvicTangent);
+    const pelvicFront = 7, pelvicCenter = 8, pelvicBack = 9;
+    const vdx = spine[pelvicCenter - 1].x - spine[pelvicCenter + 1].x;
+    const vdy = spine[pelvicCenter - 1].y - spine[pelvicCenter + 1].y;
+    const vmag = Math.hypot(vdx, vdy);
+    const vtx = vmag > 0.0001 ? vdx / vmag : headCos;
+    const vty = vmag > 0.0001 ? vdy / vmag : headSin;
+    const vnx = -vty, vny = vtx;
     const pelvicReach = fish.bodyWidth * (0.28 + 0.05 * finPulse);
-    const leftPelvic = add(left[pelvicCenter], mul(pelvicNormal, pelvicReach));
-    const rightPelvic = add(right[pelvicCenter], mul(pelvicNormal, -pelvicReach));
-    this.silhouetteTriangle(
-      left[pelvicFront],
-      leftPelvic,
-      left[pelvicBack],
+    this.silhouetteTriangleXY(
+      leftX[pelvicFront], leftY[pelvicFront],
+      leftX[pelvicCenter] + vnx * pelvicReach, leftY[pelvicCenter] + vny * pelvicReach,
+      leftX[pelvicBack], leftY[pelvicBack],
       appearance.fin,
     );
-    this.silhouetteTriangle(
-      right[pelvicFront],
-      right[pelvicBack],
-      rightPelvic,
+    this.silhouetteTriangleXY(
+      rightX[pelvicFront], rightY[pelvicFront],
+      rightX[pelvicBack], rightY[pelvicBack],
+      rightX[pelvicCenter] - vnx * pelvicReach, rightY[pelvicCenter] - vny * pelvicReach,
       appearance.fin,
     );
 
     for (let node = SPINE_NODES - 2; node >= 0; node -= 1) {
-      this.silhouetteTriangle(
-        left[node],
-        right[node],
-        right[node + 1],
-        appearance.base,
-      );
-      this.silhouetteTriangle(
-        left[node],
-        right[node + 1],
-        left[node + 1],
-        appearance.base,
-      );
+      this.silhouetteTriangleXY(leftX[node], leftY[node], rightX[node], rightY[node], rightX[node + 1], rightY[node + 1], appearance.base);
+      this.silhouetteTriangleXY(leftX[node], leftY[node], rightX[node + 1], rightY[node + 1], leftX[node + 1], leftY[node + 1], appearance.base);
     }
 
-    const headForward = normalize(
-      sub(fish.renderSpine[0], fish.renderSpine[1]),
-      fromAngle(fish.heading),
-    );
-    const headNormal = perpendicular(headForward);
-    const noseCenter = add(fish.renderSpine[0], mul(headForward, fish.bodyWidth * 0.43));
+    const hdx = spine[0].x - spine[1].x, hdy = spine[0].y - spine[1].y;
+    const hmag = Math.hypot(hdx, hdy);
+    const hfx = hmag > 0.0001 ? hdx / hmag : headCos;
+    const hfy = hmag > 0.0001 ? hdy / hmag : headSin;
+    const hnx = -hfy, hny = hfx;
+    const noseX = spine[0].x + hfx * fish.bodyWidth * 0.43;
+    const noseY = spine[0].y + hfy * fish.bodyWidth * 0.43;
     const noseHalfWidth = this.widthAt(fish, 0) * 0.72;
-    const noseLeft = add(noseCenter, mul(headNormal, noseHalfWidth));
-    const noseRight = add(noseCenter, mul(headNormal, -noseHalfWidth));
-    this.silhouetteTriangle(left[0], noseLeft, noseRight, appearance.base);
-    this.silhouetteTriangle(left[0], noseRight, right[0], appearance.base);
-    this.silhouetteCircle(
-      noseCenter,
-      Math.max(1, noseHalfWidth * 0.72),
-      appearance.base,
-    );
+    const nlX = noseX + hnx * noseHalfWidth, nlY = noseY + hny * noseHalfWidth;
+    const nrX = noseX - hnx * noseHalfWidth, nrY = noseY - hny * noseHalfWidth;
+    this.silhouetteTriangleXY(leftX[0], leftY[0], nlX, nlY, nrX, nrY, appearance.base);
+    this.silhouetteTriangleXY(leftX[0], leftY[0], nrX, nrY, rightX[0], rightY[0], appearance.base);
+    this.silhouetteCircleXY(noseX, noseY, Math.max(1, noseHalfWidth * 0.72), appearance.base);
 
     const tailNode = SPINE_NODES - 1;
-    const tailForward = normalize(
-      sub(fish.renderSpine[tailNode - 1], fish.renderSpine[tailNode]),
-      fromAngle(fish.heading),
-    );
-    const tailNormal = perpendicular(tailForward);
-    const tailBackward = mul(tailForward, -1);
+    const tdx = spine[tailNode - 1].x - spine[tailNode].x, tdy = spine[tailNode - 1].y - spine[tailNode].y;
+    const tmag = Math.hypot(tdx, tdy);
+    const tfx = tmag > 0.0001 ? tdx / tmag : headCos;
+    const tfy = tmag > 0.0001 ? tdy / tmag : headSin;
+    const tnx = -tfy, tny = tfx;
     const tailOpen = 1 + 0.14 * Math.sin(fish.swimPhase - 0.8);
-    const tailEdge = (station: number, across: number): Vec2 => {
-      // A wave travels off the fin: each station trails the last by a little more.
-      const s = station / (KOI_TAIL_REACH.length - 1);
-      const sway = fish.bodyWidth * (
-        Math.sin(fish.swimPhase - 1.3 - s * 2.4) * 0.3 * s * (0.2 + fish.tailEffort)
-        + fish.turnBend * 0.28 * s * s
-      );
-      return add(
-        add(fish.renderSpine[tailNode], mul(tailBackward, fish.bodyWidth * KOI_TAIL_REACH[station])),
-        mul(tailNormal, sway + across * fish.bodyWidth * tailOpen),
-      );
-    };
+    const baseTailX = spine[tailNode].x, baseTailY = spine[tailNode].y;
+    const bw = fish.bodyWidth;
     for (let station = 0; station < KOI_TAIL_REACH.length - 1; station += 1) {
+      const sA = station / (KOI_TAIL_REACH.length - 1);
+      const sB = (station + 1) / (KOI_TAIL_REACH.length - 1);
+      const swayA = bw * (Math.sin(fish.swimPhase - 1.3 - sA * 2.4) * 0.3 * sA * (0.2 + fish.tailEffort) + fish.turnBend * 0.28 * sA * sA);
+      const swayB = bw * (Math.sin(fish.swimPhase - 1.3 - sB * 2.4) * 0.3 * sB * (0.2 + fish.tailEffort) + fish.turnBend * 0.28 * sB * sB);
+      const reachAX = baseTailX - tfx * bw * KOI_TAIL_REACH[station], reachAY = baseTailY - tfy * bw * KOI_TAIL_REACH[station];
+      const reachBX = baseTailX - tfx * bw * KOI_TAIL_REACH[station + 1], reachBY = baseTailY - tfy * bw * KOI_TAIL_REACH[station + 1];
       for (let side = -1; side <= 1; side += 2) {
-        const innerA = tailEdge(station, side * KOI_TAIL_NOTCH[station]);
-        const outerA = tailEdge(station, side * KOI_TAIL_SPREAD[station]);
-        const innerB = tailEdge(station + 1, side * KOI_TAIL_NOTCH[station + 1]);
-        const outerB = tailEdge(station + 1, side * KOI_TAIL_SPREAD[station + 1]);
-        this.silhouetteTriangle(innerA, outerA, outerB, appearance.fin);
-        this.silhouetteTriangle(innerA, outerB, innerB, appearance.fin);
+        const iA = swayA + side * KOI_TAIL_NOTCH[station] * bw * tailOpen;
+        const oA = swayA + side * KOI_TAIL_SPREAD[station] * bw * tailOpen;
+        const iB = swayB + side * KOI_TAIL_NOTCH[station + 1] * bw * tailOpen;
+        const oB = swayB + side * KOI_TAIL_SPREAD[station + 1] * bw * tailOpen;
+        this.silhouetteTriangleXY(
+          reachAX + tnx * iA, reachAY + tny * iA,
+          reachAX + tnx * oA, reachAY + tny * oA,
+          reachBX + tnx * oB, reachBY + tny * oB,
+          appearance.fin,
+        );
+        this.silhouetteTriangleXY(
+          reachAX + tnx * iA, reachAY + tny * iA,
+          reachBX + tnx * oB, reachBY + tny * oB,
+          reachBX + tnx * iB, reachBY + tny * iB,
+          appearance.fin,
+        );
       }
     }
 
     // Pattern positions are authored in normalized body space. The shapes sample
     // the live spine, so they stay attached when the fish bends and turns.
-    for (const [patchIndex, patch] of patchesFor(appearance).entries()) {
+    const patches = patchesFor(appearance);
+    for (let patchIndex = 0; patchIndex < patches.length; patchIndex++) {
+      const patch = patches[patchIndex];
       const spinePosition = patch.position * (SPINE_NODES - 1);
       const node = Math.min(SPINE_NODES - 2, Math.floor(spinePosition));
       const amount = spinePosition - node;
-      const center = lerp(fish.renderSpine[node], fish.renderSpine[node + 1], amount);
+      const cx = spine[node].x + (spine[node + 1].x - spine[node].x) * amount;
+      const cy = spine[node].y + (spine[node + 1].y - spine[node].y) * amount;
       const previous = Math.max(0, node - 1);
       const next = Math.min(SPINE_NODES - 1, node + 2);
-      const forward = normalize(
-        sub(fish.renderSpine[previous], fish.renderSpine[next]),
-        fromAngle(fish.heading),
-      );
-      const normal = perpendicular(forward);
-      const localWidth =
-        this.widthAt(fish, node) * (1 - amount) +
-        this.widthAt(fish, node + 1) * amount;
-      const patchCenter = add(center, mul(normal, localWidth * patch.offset));
-      const patchColor =
-        patch.color === "accent" ? appearance.accent : appearance.marking;
+      const fdx = spine[previous].x - spine[next].x, fdy = spine[previous].y - spine[next].y;
+      const fmag = Math.hypot(fdx, fdy);
+      const fx = fmag > 0.0001 ? fdx / fmag : headCos;
+      const fy = fmag > 0.0001 ? fdy / fmag : headSin;
+      const nx = -fy, ny = fx;
+      const localWidth = this.widthAt(fish, node) * (1 - amount) + this.widthAt(fish, node + 1) * amount;
+      const patchColor = patch.color === "accent" ? appearance.accent : appearance.marking;
 
-      this.bodyTriangles.ellipse(
-        patchCenter,
-        forward,
-        normal,
+      this.bodyTriangles.ellipseXY(
+        cx + nx * localWidth * patch.offset,
+        cy + ny * localWidth * patch.offset,
+        fx, fy, nx, ny,
         fish.bodyLength * patch.length,
         localWidth * patch.width,
         patchColor,
@@ -867,36 +821,19 @@ export class FishRenderer {
       );
     }
 
-    const eyeAnchor = add(
-      fish.renderSpine[0],
-      mul(headForward, fish.bodyWidth * 0.08),
-    );
+    const eyeAX = spine[0].x + hfx * fish.bodyWidth * 0.08;
+    const eyeAY = spine[0].y + hfy * fish.bodyWidth * 0.08;
     const eyeOffset = this.widthAt(fish, 0) * 0.58;
     const eyeRadius = Math.max(0.58, fish.bodyWidth * 0.11);
-    this.bodyTriangles.circle(
-      add(eyeAnchor, mul(headNormal, eyeOffset)),
-      eyeRadius,
-      appearance.eye,
-      6,
-    );
-    this.bodyTriangles.circle(
-      add(eyeAnchor, mul(headNormal, -eyeOffset)),
-      eyeRadius,
-      appearance.eye,
-      6,
-    );
+    this.bodyTriangles.circleXY(eyeAX + hnx * eyeOffset, eyeAY + hny * eyeOffset, eyeRadius, appearance.eye, 6);
+    this.bodyTriangles.circleXY(eyeAX - hnx * eyeOffset, eyeAY - hny * eyeOffset, eyeRadius, appearance.eye, 6);
     // A speck of reflected sky, only where an eye is large enough to carry it.
     if (eyeRadius >= 0.8) {
       this.glintColor.copy(appearance.base).lerp(DEFAULT_COLOR, 0.72);
-      const glintOffset = { x: this.weather.surface.lightDirection.x * eyeRadius * 0.35, y: -this.weather.surface.lightDirection.y * eyeRadius * 0.35 };
-      for (const side of [1, -1]) {
-        this.bodyTriangles.circle(
-          add(add(eyeAnchor, mul(headNormal, side * eyeOffset)), glintOffset),
-          eyeRadius * 0.42,
-          this.glintColor,
-          4,
-        );
-      }
+      const gxOff = this.weather.surface.lightDirection.x * eyeRadius * 0.35;
+      const gyOff = -this.weather.surface.lightDirection.y * eyeRadius * 0.35;
+      this.bodyTriangles.circleXY(eyeAX + hnx * eyeOffset + gxOff, eyeAY + hny * eyeOffset + gyOff, eyeRadius * 0.42, this.glintColor, 4);
+      this.bodyTriangles.circleXY(eyeAX - hnx * eyeOffset + gxOff, eyeAY - hny * eyeOffset + gyOff, eyeRadius * 0.42, this.glintColor, 4);
     }
   }
 
