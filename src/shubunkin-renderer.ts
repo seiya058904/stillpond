@@ -11,6 +11,8 @@ import type { SurfaceWeather } from "./weather-pass";
 const BODY_T = [0, 0.05, 0.12, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.92, 1] as const;
 const BODY_WIDTH = [0.032, 0.082, 0.124, 0.156, 0.164, 0.15, 0.122, 0.092, 0.064, 0.046, 0.034] as const;
 const BAND = [-1, -0.66, -0.3, 0, 0.3, 0.66, 1] as const;
+const BAND_RADIAL = Float32Array.from(BAND, u => 1.07 - 0.3 * Math.pow(Math.abs(u), 1.45));
+const BODY_LONG = Float32Array.from(BODY_T, t => 0.96 + Math.sin(clamp(t, 0, 1) * Math.PI) * 0.08);
 const SEGMENTS = BODY_T.length - 1, BANDS = BAND.length - 1;
 const TAIL_TRIANGLES = THREE.ShapeUtils.triangulateShape(SHUBUNKIN_TAIL.map(([x, y]) => new THREE.Vector2(x, y)), []);
 const PECTORAL_LENGTH = 0.27, PELVIC_LENGTH = 0.13;
@@ -146,12 +148,19 @@ export class ShubunkinRenderer {
   private readonly finOpen = new Float32Array(MAX_SHUBUNKIN * 2).fill(0.3);
   private readonly order: number[] = [];
   private readonly sample = { x: 0, y: 0, forwardX: 1, forwardY: 0 };
-  private readonly sample2 = { x: 0, y: 0, forwardX: 1, forwardY: 0 };
   private readonly stationX = new Float32Array(BODY_T.length);
   private readonly stationY = new Float32Array(BODY_T.length);
   private readonly stationFX = new Float32Array(BODY_T.length);
   private readonly stationFY = new Float32Array(BODY_T.length);
   private readonly stationFacing = new Float32Array(BODY_T.length);
+  private readonly bodyShadeR = new Float32Array(BODY_T.length * BAND.length);
+  private readonly bodyShadeG = new Float32Array(BODY_T.length * BAND.length);
+  private readonly bodyShadeB = new Float32Array(BODY_T.length * BAND.length);
+  private readonly ringX = new Float32Array(12);
+  private readonly ringY = new Float32Array(12);
+  private readonly ringR = new Float32Array(12);
+  private readonly ringG = new Float32Array(12);
+  private readonly ringB = new Float32Array(12);
   private readonly color = new THREE.Color();
   private readonly colorB = new THREE.Color();
   private readonly colorC = new THREE.Color();
@@ -325,17 +334,39 @@ export class ShubunkinRenderer {
   }
 
   private drawBody(fish: ShubunkinAgent, gulp: number): void {
-    const length = fish.bodyLength;
+    const length = fish.bodyLength, bandVerts = BAND.length;
+    const depth = fish.depth, waterMix = depth * 0.38, depthMul = 1 - depth * 0.3;
+    const wtR = WATER_TINT.r, wtG = WATER_TINT.g, wtB = WATER_TINT.b;
+    const plR = TONES[Tone.pearl].r, plG = TONES[Tone.pearl].g, plB = TONES[Tone.pearl].b;
+    for (let s = 0; s < BODY_T.length; s++) {
+      const t = BODY_T[s], longShade = BODY_LONG[s], facing = this.stationFacing[s];
+      const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55 + fish.phaseOffset);
+      const glintMix = wave > 0.72 ? (wave - 0.72) / 0.28 * this.shimmer * 0.42 : 0;
+      const rowBase = s * bandVerts;
+      for (let b = 0; b < bandVerts; b++) {
+        const idx = rowBase + b, u = BAND[b];
+        const base = this.baseToneAt(this.baseColor, t, u);
+        const lit = clamp(u * facing, -1, 1);
+        const shade = (BAND_RADIAL[b] + lit * 0.17) * longShade;
+        let r = base.r * shade, g = base.g * shade, bl = base.b * shade;
+        if (glintMix > 0 && lit > 0) {
+          r += (plR - r) * glintMix; g += (plG - g) * glintMix; bl += (plB - bl) * glintMix;
+        }
+        this.bodyShadeR[idx] = (r + (wtR - r) * waterMix) * depthMul;
+        this.bodyShadeG[idx] = (g + (wtG - g) * waterMix) * depthMul;
+        this.bodyShadeB[idx] = (bl + (wtB - bl) * waterMix) * depthMul;
+      }
+    }
     for (let segment = 0; segment < SEGMENTS; segment++) {
       const widthA = this.bodyHalfWidth(segment, length, gulp), widthB = this.bodyHalfWidth(segment + 1, length, gulp);
-      const tA = BODY_T[segment], tB = BODY_T[segment + 1];
-      const fA = this.stationFacing[segment], fB = this.stationFacing[segment + 1];
+      const rowA = segment * bandVerts, rowB = rowA + bandVerts;
       for (let band = 0; band < BANDS; band++) {
         const u0 = BAND[band], u1 = BAND[band + 1];
-        this.shadeSurface(this.color, this.baseToneAt(this.baseColor, tA, u0), tA, u0, fA, fish);
-        this.shadeSurface(this.colorB, this.baseToneAt(this.baseColor, tA, u1), tA, u1, fA, fish);
-        this.shadeSurface(this.colorC, this.baseToneAt(this.baseColor, tB, u1), tB, u1, fB, fish);
-        this.shadeSurface(this.colorD, this.baseToneAt(this.baseColor, tB, u0), tB, u0, fB, fish);
+        const iA0 = rowA + band, iA1 = iA0 + 1, iB0 = rowB + band, iB1 = iB0 + 1;
+        this.color.setRGB(this.bodyShadeR[iA0], this.bodyShadeG[iA0], this.bodyShadeB[iA0]);
+        this.colorB.setRGB(this.bodyShadeR[iA1], this.bodyShadeG[iA1], this.bodyShadeB[iA1]);
+        this.colorC.setRGB(this.bodyShadeR[iB1], this.bodyShadeG[iB1], this.bodyShadeB[iB1]);
+        this.colorD.setRGB(this.bodyShadeR[iB0], this.bodyShadeG[iB0], this.bodyShadeB[iB0]);
         this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
         this.bodyPoint(this.shapeBatch, fish, segment, u1 * widthA, this.colorB, false);
         this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
@@ -358,30 +389,29 @@ export class ShubunkinRenderer {
   private drawPatches(fish: ShubunkinAgent, index: number): void {
     const length = fish.bodyLength;
     for (const patch of this.patches[index]) {
-      const tone = TONES[patch.tone];
+      const tone = TONES[patch.tone], sides = patch.sides;
       sampleSwimSpine(fish, patch.t, this.sample);
       const wC = bodyWidthAt(patch.t) * length;
       const cx = this.sample.x - this.sample.forwardY * patch.across * wC;
       const cy = this.sample.y + this.sample.forwardX * patch.across * wC;
       const cFacing = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
       this.shadeSurface(this.color, tone, patch.t, patch.across, cFacing, fish);
-      for (let i = 0; i < patch.sides; i++) {
-        const j = (i + 1) % patch.sides;
+      for (let i = 0; i < sides; i++) {
         const tA = patch.ringT[i], uA = patch.ringU[i];
-        const tB = patch.ringT[j], uB = patch.ringU[j];
         sampleSwimSpine(fish, tA, this.sample);
         const wA = bodyWidthAt(tA) * length;
-        const ax = this.sample.x - this.sample.forwardY * uA * wA;
-        const ay = this.sample.y + this.sample.forwardX * uA * wA;
+        this.ringX[i] = this.sample.x - this.sample.forwardY * uA * wA;
+        this.ringY[i] = this.sample.y + this.sample.forwardX * uA * wA;
         this.shadeSurface(this.colorB, tone, tA, uA, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish);
-        sampleSwimSpine(fish, tB, this.sample2);
-        const wB = bodyWidthAt(tB) * length;
-        const bx = this.sample2.x - this.sample2.forwardY * uB * wB;
-        const by = this.sample2.y + this.sample2.forwardX * uB * wB;
-        this.shadeSurface(this.colorC, tone, tB, uB, -this.sample2.forwardY * this.sunX + this.sample2.forwardX * this.sunY, fish);
+        this.ringR[i] = this.colorB.r; this.ringG[i] = this.colorB.g; this.ringB[i] = this.colorB.b;
+      }
+      for (let i = 0; i < sides; i++) {
+        const j = i + 1 < sides ? i + 1 : 0;
+        this.colorB.setRGB(this.ringR[i], this.ringG[i], this.ringB[i]);
+        this.colorC.setRGB(this.ringR[j], this.ringG[j], this.ringB[j]);
         this.point(this.shapeBatch, fish, cx, cy, this.color, false);
-        this.point(this.shapeBatch, fish, ax, ay, this.colorB, false);
-        this.point(this.shapeBatch, fish, bx, by, this.colorC, false);
+        this.point(this.shapeBatch, fish, this.ringX[i], this.ringY[i], this.colorB, false);
+        this.point(this.shapeBatch, fish, this.ringX[j], this.ringY[j], this.colorC, false);
       }
     }
   }

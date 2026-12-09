@@ -58,6 +58,8 @@ export interface CompiledSpecies {
   mouth: THREE.Color | null;
   segments: number;
   bandCount: number;
+  bandRadial: Float32Array;
+  stationLong: Float32Array;
   budget: VertexBudget;
 }
 
@@ -165,11 +167,13 @@ function compile(art: SpeciesArt): CompiledSpecies {
   const ridgeVertices = (items: readonly CompiledRidge[]) => sum(items, ridge => ridge.triangles.length * 3 * (ridge.art.mirror ? 2 : 1));
   const eyeVertices = 2 * art.eye.sides * 3 + (art.eye.glint ? 6 : 0);
   const patVertices = patternVertices(art.patterns?.(0));
+  const bandRadial = Float32Array.from(art.bands, u => 1.07 - 0.3 * Math.pow(Math.abs(u), 1.45));
+  const stationLong = Float32Array.from(art.stations, t => 0.96 + Math.sin(clamp(t, 0, 1) * Math.PI) * 0.08);
   const shadowLayers = tail.filter(layer => layer.shadow);
   const tailSides = tail.flatMap(layer => layer.sides);
   const waveFrom = Math.min(...tailSides.map(side => side.from));
   return {
-    art, tail, fins, ridges, segments, bandCount, waveFrom,
+    art, tail, fins, ridges, segments, bandCount, bandRadial, stationLong, waveFrom,
     waveSpan: Math.max(Math.max(...tailSides.map(side => side.to)) - waveFrom, 0.001),
     palette: art.palette.map(onScreen),
     glint: onScreen(art.glintTone),
@@ -262,6 +266,24 @@ export class SpeciesRenderer {
   private stationFX = new Float32Array(16);
   private stationFY = new Float32Array(16);
   private stationFacing = new Float32Array(16);
+  private bodyShadeR = new Float32Array(128);
+  private bodyShadeG = new Float32Array(128);
+  private bodyShadeB = new Float32Array(128);
+  private ringX = new Float32Array(16);
+  private ringY = new Float32Array(16);
+  private ringR = new Float32Array(16);
+  private ringG = new Float32Array(16);
+  private ringB = new Float32Array(16);
+  private readonly bandLeadX = new Float32Array(BAND_U.length);
+  private readonly bandLeadY = new Float32Array(BAND_U.length);
+  private readonly bandLeadR = new Float32Array(BAND_U.length);
+  private readonly bandLeadG = new Float32Array(BAND_U.length);
+  private readonly bandLeadB = new Float32Array(BAND_U.length);
+  private readonly bandTrailX = new Float32Array(BAND_U.length);
+  private readonly bandTrailY = new Float32Array(BAND_U.length);
+  private readonly bandTrailR = new Float32Array(BAND_U.length);
+  private readonly bandTrailG = new Float32Array(BAND_U.length);
+  private readonly bandTrailB = new Float32Array(BAND_U.length);
   private readonly color = new THREE.Color();
   private readonly colorB = new THREE.Color();
   private readonly colorC = new THREE.Color();
@@ -579,24 +601,48 @@ export class SpeciesRenderer {
   }
 
   private drawBody(fish: SpeciesBody, species: CompiledSpecies, vertexRGB: Float32Array, gulp: number): void {
-    const {art, segments, bandCount} = species, {bands, stations, widths} = art, length = fish.bodyLength;
-    const bandVerts = bands.length;
+    const {art, segments, bandCount, bandRadial, stationLong} = species, {bands, stations, widths} = art, length = fish.bodyLength;
+    const stationCount = stations.length, bandVerts = bands.length;
+    const needed = stationCount * bandVerts;
+    if (needed > this.bodyShadeR.length) {
+      this.bodyShadeR = new Float32Array(needed);
+      this.bodyShadeG = new Float32Array(needed);
+      this.bodyShadeB = new Float32Array(needed);
+    }
+    const depth = fish.depth, waterMix = depth * 0.38, depthMul = 1 - depth * 0.3;
+    const wtR = WATER_TINT.r, wtG = WATER_TINT.g, wtB = WATER_TINT.b;
+    const glR = species.glint.r, glG = species.glint.g, glB = species.glint.b;
+    const shimmerScale = this.shimmer * art.shimmer;
+    for (let s = 0; s < stationCount; s++) {
+      const t = stations[s], longShade = stationLong[s], facing = this.stationFacing[s];
+      const wave = Math.sin(t * 10.5 - fish.swimPhase * 0.55);
+      const glintMix = wave > 0.72 ? (wave - 0.72) / 0.28 * shimmerScale * 0.42 : 0;
+      const rowBase = s * bandVerts;
+      for (let b = 0; b < bandVerts; b++) {
+        const idx = rowBase + b, off = idx * 3;
+        const lit = clamp(bands[b] * facing, -1, 1);
+        const shade = (bandRadial[b] + lit * 0.17) * longShade;
+        let r = vertexRGB[off] * shade, g = vertexRGB[off + 1] * shade, bl = vertexRGB[off + 2] * shade;
+        if (glintMix > 0 && lit > 0) {
+          r += (glR - r) * glintMix; g += (glG - g) * glintMix; bl += (glB - bl) * glintMix;
+        }
+        this.bodyShadeR[idx] = (r + (wtR - r) * waterMix) * depthMul;
+        this.bodyShadeG[idx] = (g + (wtG - g) * waterMix) * depthMul;
+        this.bodyShadeB[idx] = (bl + (wtB - bl) * waterMix) * depthMul;
+      }
+    }
     const swell = species.mouth ? gulp * 0.3 : 0;
     for (let segment = 0; segment < segments; segment++) {
       const widthA = widths[segment] * length * (segment < 2 ? 1 + swell : 1);
       const widthB = widths[segment + 1] * length * (segment + 1 < 2 ? 1 + swell : 1);
-      const tA = stations[segment], tB = stations[segment + 1];
-      const fA = this.stationFacing[segment], fB = this.stationFacing[segment + 1];
+      const rowA = segment * bandVerts, rowB = rowA + bandVerts;
       for (let band = 0; band < bandCount; band++) {
         const u0 = bands[band], u1 = bands[band + 1];
-        const oA0 = (segment * bandVerts + band) * 3;
-        const oA1 = oA0 + 3;
-        const oB0 = ((segment + 1) * bandVerts + band) * 3;
-        const oB1 = oB0 + 3;
-        this.shadeSurface(this.color, vertexRGB[oA0], vertexRGB[oA0 + 1], vertexRGB[oA0 + 2], tA, u0, fA, fish, species);
-        this.shadeSurface(this.colorB, vertexRGB[oA1], vertexRGB[oA1 + 1], vertexRGB[oA1 + 2], tA, u1, fA, fish, species);
-        this.shadeSurface(this.colorC, vertexRGB[oB1], vertexRGB[oB1 + 1], vertexRGB[oB1 + 2], tB, u1, fB, fish, species);
-        this.shadeSurface(this.colorD, vertexRGB[oB0], vertexRGB[oB0 + 1], vertexRGB[oB0 + 2], tB, u0, fB, fish, species);
+        const iA0 = rowA + band, iA1 = iA0 + 1, iB0 = rowB + band, iB1 = iB0 + 1;
+        this.color.setRGB(this.bodyShadeR[iA0], this.bodyShadeG[iA0], this.bodyShadeB[iA0]);
+        this.colorB.setRGB(this.bodyShadeR[iA1], this.bodyShadeG[iA1], this.bodyShadeB[iA1]);
+        this.colorC.setRGB(this.bodyShadeR[iB1], this.bodyShadeG[iB1], this.bodyShadeB[iB1]);
+        this.colorD.setRGB(this.bodyShadeR[iB0], this.bodyShadeG[iB0], this.bodyShadeB[iB0]);
         this.bodyPoint(this.shapeBatch, fish, segment, u0 * widthA, this.color, false);
         this.bodyPoint(this.shapeBatch, fish, segment, u1 * widthA, this.colorB, false);
         this.bodyPoint(this.shapeBatch, fish, segment + 1, u1 * widthB, this.colorC, false);
@@ -622,65 +668,65 @@ export class SpeciesRenderer {
     for (const pattern of patterns) {
       const {r, g, b} = pattern.color;
       if (pattern.kind === "patch") {
+        const sides = pattern.sides;
+        if (sides > this.ringX.length) {
+          this.ringX = new Float32Array(sides); this.ringY = new Float32Array(sides);
+          this.ringR = new Float32Array(sides); this.ringG = new Float32Array(sides); this.ringB = new Float32Array(sides);
+        }
         sampleSwimSpine(pose, pattern.t, this.sample);
         const wCenter = widthAt(art, pattern.t) * length;
         const cx = this.sample.x - this.sample.forwardY * pattern.across * wCenter;
         const cy = this.sample.y + this.sample.forwardX * pattern.across * wCenter;
         const cFacing = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
         this.shadeSurface(this.color, r, g, b, pattern.t, pattern.across, cFacing, fish, species);
-        for (let i = 0; i < pattern.sides; i++) {
-          const j = (i + 1) % pattern.sides;
+        for (let i = 0; i < sides; i++) {
           const tA = pattern.ringT[i], uA = pattern.ringU[i];
-          const tB = pattern.ringT[j], uB = pattern.ringU[j];
           sampleSwimSpine(pose, tA, this.sample);
           const wA = widthAt(art, tA) * length;
-          const ax = this.sample.x - this.sample.forwardY * uA * wA;
-          const ay = this.sample.y + this.sample.forwardX * uA * wA;
-          const fA = -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY;
-          this.shadeSurface(this.colorB, r, g, b, tA, uA, fA, fish, species);
-          sampleSwimSpine(pose, tB, this.sample2);
-          const wB = widthAt(art, tB) * length;
-          const bx = this.sample2.x - this.sample2.forwardY * uB * wB;
-          const by = this.sample2.y + this.sample2.forwardX * uB * wB;
-          const fB = -this.sample2.forwardY * this.sunX + this.sample2.forwardX * this.sunY;
-          this.shadeSurface(this.colorC, r, g, b, tB, uB, fB, fish, species);
+          this.ringX[i] = this.sample.x - this.sample.forwardY * uA * wA;
+          this.ringY[i] = this.sample.y + this.sample.forwardX * uA * wA;
+          this.shadeSurface(this.colorB, r, g, b, tA, uA, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+          this.ringR[i] = this.colorB.r; this.ringG[i] = this.colorB.g; this.ringB[i] = this.colorB.b;
+        }
+        for (let i = 0; i < sides; i++) {
+          const j = i + 1 < sides ? i + 1 : 0;
+          this.colorB.setRGB(this.ringR[i], this.ringG[i], this.ringB[i]);
+          this.colorC.setRGB(this.ringR[j], this.ringG[j], this.ringB[j]);
           this.point(this.shapeBatch, fish, cx, cy, this.color, false);
-          this.point(this.shapeBatch, fish, ax, ay, this.colorB, false);
-          this.point(this.shapeBatch, fish, bx, by, this.colorC, false);
+          this.point(this.shapeBatch, fish, this.ringX[i], this.ringY[i], this.colorB, false);
+          this.point(this.shapeBatch, fish, this.ringX[j], this.ringY[j], this.colorC, false);
         }
       } else if (pattern.kind === "band") {
+        for (let i = 0; i < BAND_U.length; i++) {
+          const u = BAND_U[i], shift = Math.abs(u) * pattern.slant;
+          const tA = clamp(pattern.tStart + shift, 0.01, 0.99);
+          const tB = clamp(pattern.tEnd + shift, 0.01, 0.99);
+          sampleSwimSpine(pose, tA, this.sample);
+          const wA = widthAt(art, tA) * length * u;
+          this.bandLeadX[i] = this.sample.x - this.sample.forwardY * wA;
+          this.bandLeadY[i] = this.sample.y + this.sample.forwardX * wA;
+          this.shadeSurface(this.color, r, g, b, tA, u, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+          this.bandLeadR[i] = this.color.r; this.bandLeadG[i] = this.color.g; this.bandLeadB[i] = this.color.b;
+
+          sampleSwimSpine(pose, tB, this.sample);
+          const wB = widthAt(art, tB) * length * u;
+          this.bandTrailX[i] = this.sample.x - this.sample.forwardY * wB;
+          this.bandTrailY[i] = this.sample.y + this.sample.forwardX * wB;
+          this.shadeSurface(this.color, r, g, b, tB, u, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
+          this.bandTrailR[i] = this.color.r; this.bandTrailG[i] = this.color.g; this.bandTrailB[i] = this.color.b;
+        }
         for (let i = 0; i < BAND_U.length - 1; i++) {
-          const u0 = BAND_U[i], u1 = BAND_U[i + 1];
-          const t0A = clamp(pattern.tStart + Math.abs(u0) * pattern.slant, 0.01, 0.99);
-          const t0B = clamp(pattern.tEnd + Math.abs(u0) * pattern.slant, 0.01, 0.99);
-          const t1A = clamp(pattern.tStart + Math.abs(u1) * pattern.slant, 0.01, 0.99);
-          const t1B = clamp(pattern.tEnd + Math.abs(u1) * pattern.slant, 0.01, 0.99);
-          sampleSwimSpine(pose, t0A, this.sample);
-          const w0A = widthAt(art, t0A) * length * u0;
-          const x0A = this.sample.x - this.sample.forwardY * w0A, y0A = this.sample.y + this.sample.forwardX * w0A;
-          this.shadeSurface(this.color, r, g, b, t0A, u0, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
-
-          sampleSwimSpine(pose, t1A, this.sample);
-          const w1A = widthAt(art, t1A) * length * u1;
-          const x1A = this.sample.x - this.sample.forwardY * w1A, y1A = this.sample.y + this.sample.forwardX * w1A;
-          this.shadeSurface(this.colorB, r, g, b, t1A, u1, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
-
-          sampleSwimSpine(pose, t1B, this.sample);
-          const w1B = widthAt(art, t1B) * length * u1;
-          const x1B = this.sample.x - this.sample.forwardY * w1B, y1B = this.sample.y + this.sample.forwardX * w1B;
-          this.shadeSurface(this.colorC, r, g, b, t1B, u1, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
-
-          sampleSwimSpine(pose, t0B, this.sample);
-          const w0B = widthAt(art, t0B) * length * u0;
-          const x0B = this.sample.x - this.sample.forwardY * w0B, y0B = this.sample.y + this.sample.forwardX * w0B;
-          this.shadeSurface(this.colorD, r, g, b, t0B, u0, -this.sample.forwardY * this.sunX + this.sample.forwardX * this.sunY, fish, species);
-
-          this.point(this.shapeBatch, fish, x0A, y0A, this.color, false);
-          this.point(this.shapeBatch, fish, x1A, y1A, this.colorB, false);
-          this.point(this.shapeBatch, fish, x1B, y1B, this.colorC, false);
-          this.point(this.shapeBatch, fish, x0A, y0A, this.color, false);
-          this.point(this.shapeBatch, fish, x1B, y1B, this.colorC, false);
-          this.point(this.shapeBatch, fish, x0B, y0B, this.colorD, false);
+          const j = i + 1;
+          this.color.setRGB(this.bandLeadR[i], this.bandLeadG[i], this.bandLeadB[i]);
+          this.colorB.setRGB(this.bandLeadR[j], this.bandLeadG[j], this.bandLeadB[j]);
+          this.colorC.setRGB(this.bandTrailR[j], this.bandTrailG[j], this.bandTrailB[j]);
+          this.colorD.setRGB(this.bandTrailR[i], this.bandTrailG[i], this.bandTrailB[i]);
+          this.point(this.shapeBatch, fish, this.bandLeadX[i], this.bandLeadY[i], this.color, false);
+          this.point(this.shapeBatch, fish, this.bandLeadX[j], this.bandLeadY[j], this.colorB, false);
+          this.point(this.shapeBatch, fish, this.bandTrailX[j], this.bandTrailY[j], this.colorC, false);
+          this.point(this.shapeBatch, fish, this.bandLeadX[i], this.bandLeadY[i], this.color, false);
+          this.point(this.shapeBatch, fish, this.bandTrailX[j], this.bandTrailY[j], this.colorC, false);
+          this.point(this.shapeBatch, fish, this.bandTrailX[i], this.bandTrailY[i], this.colorD, false);
         }
       } else {
         sampleSwimSpine(pose, pattern.t, this.sample);
