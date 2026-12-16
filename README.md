@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://seiya058904.github.io/stillpond/">
+    <img src="docs/readme-cover.svg" width="100%" alt="STILLPOND — illustrated project cover" />
+  </a>
+</p>
+
 <!-- project:start -->
 # Stillpond
 
@@ -5,12 +11,6 @@ A calm digital pond with procedural koi, full-viewport scenery, and English / Si
 
 **V1.4.1** · [Open the pond](https://seiya058904.github.io/stillpond/) · [Source](https://github.com/seiya058904/stillpond)
 <!-- project:end -->
-
-<p align="center">
-  <a href="https://seiya058904.github.io/stillpond/">
-    <img src="docs/readme-cover.svg" width="100%" alt="STILLPOND — illustrated project cover" />
-  </a>
-</p>
 
 <div align="center">
 
